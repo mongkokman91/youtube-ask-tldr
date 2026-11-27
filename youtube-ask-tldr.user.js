@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.2
+// @version      0.2.3
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -27,7 +27,7 @@
   const MODEL = 'gemini-3.8-flash';
   const PREFIX = 'youtube-ask-tldr:';
   const KEY = PREFIX + 'gemini-key', AUTO = PREFIX + 'autofill', BUDGET = PREFIX + 'auto-budget';
-  const MAX_AUTO = 6;
+  const MAX_AUTO = 30;
   const seen = new Map(), listeners = new Map(), errors = new Map(), visible = new Set();
   let busy = '', stoppedUntil = 0, scanTimer, autoTimer;
 
@@ -262,7 +262,7 @@
   });
   GM_registerMenuCommand('Toggle auto previews (off by default)', () => {
     const enable = !GM_getValue(AUTO, false);
-    if (enable && !window.confirm('Send visible public video links to Gemini automatically, up to 6 requests every 24 hours in this browser? Gemini quota and billing may apply.')) return;
+    if (enable && !window.confirm('Send visible public video links to Gemini automatically, up to 30 requests every 24 hours in this browser? Gemini quota and billing may apply.')) return;
     GM_setValue(AUTO, enable);
     window.alert(enable ? 'Auto previews on. Set a Gemini key if needed.' : 'Auto previews off.');
     scheduleAuto();
