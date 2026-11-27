@@ -1,11 +1,9 @@
-# YouTube Ask TL;DR
+# YouTube TL;DR
 
-[Install or update YouTube Ask TL;DR](https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js) in Violentmonkey or Tampermonkey, then reload YouTube while signed in. If you previously installed the ZIP prototype, confirm this as an update to the existing script to keep saved summaries. Future versions are checked by your userscript manager when automatic updates are enabled.
+[Install or update in Violentmonkey](https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js), then reload YouTube. The existing userscript name and installation identity are unchanged. Automatic updates use this repo.
 
-1. Open **Subscriptions**. A TL;DR box sits below each supported video title. Choose **Open video to summarize** to open its normal watch page in a new tab.
-2. Choose **Summarize with YouTube Ask** below the video. The script opens the native **Ask about this video** panel and clicks its built-in **Summarize the video** button.
-3. If the panel exposes an identifiable new assistant answer, its text appears below the video and on the matching feed card. Otherwise copy the completed summary from the native panel and use **Paste Ask answer manually → Save TL;DR** below the video. You can close the watch tab after the summary is saved.
+On Home, Subscriptions, and other supported feeds, click **TL;DR** under a video title. The preview appears in the same card as one short paragraph. No watch page, extra tab, embedded player, or autoplay.
 
-It only asks one video at a time when you click on the watch page. Existing summaries appear on the feed without further requests. It does not make requests itself, call undocumented endpoints, use an API key, send text to another AI, or play videos in hidden tabs. Summaries are stored in the userscript manager's local storage in the current browser profile (no cross-device sync); use **Clear saved TL;DR** under a video to remove its saved summary.
+Paste a Gemini API key the first time, or use **Set Gemini API key** in the userscript menu. Your key is saved in that browser's userscript storage, not in GitHub. It can be the same valid Gemini key you use elsewhere, but another userscript cannot read it. To generate previews without clicking individual cards, use **Toggle auto previews** in the userscript menu. It is off by default and limited to six visible-card requests per 24 hours per browser profile. Saved previews don't consume requests.
 
-YouTube shows Ask on select signed-in watch pages. This prototype expects English control labels and is intended for the desktop website; no guarantee for Shorts, native apps, or every video. The Ask panel layout can change. [YouTube Help: Ask on the watch page](https://support.google.com/youtube/answer/14110396).
+The script sends the selected public video's canonical URL to Google's [Gemini video input API](https://ai.google.dev/gemini-api/docs/video-understanding#youtube) with a request for a concise, grounded preview. API limits and billing depend on the key's project. The key is sent to Gemini in a request header, not to YouTube. Private, unlisted, livestream, or unsupported videos may have no preview. The script does not guess from thumbnails or titles.
