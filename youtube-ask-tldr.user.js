@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.3
+// @version      0.2.4
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -26,10 +26,9 @@
   const API = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   const MODEL = 'gemini-3.8-flash';
   const PREFIX = 'youtube-ask-tldr:';
-  const KEY = PREFIX + 'gemini-key', AUTO = PREFIX + 'autofill', BUDGET = PREFIX + 'auto-budget';
-  const MAX_AUTO = 30;
-  const seen = new Map(), listeners = new Map(), errors = new Map(), visible = new Set();
-  let busy = '', stoppedUntil = 0, scanTimer, autoTimer;
+  const KEY = PREFIX + 'gemini-key', AUTO = PREFIX + 'page-autofill';
+  const seen = new Map(), listeners = new Map(), errors = new Map();
+  let busy = '', stoppedUntil = 0, autoQuotaPaused = false, navigating = false, scanTimer, autoTimer;
 
   function videoId(href) {
     try {
@@ -94,16 +93,6 @@
       view.note.hidden = !view.note.textContent;
     }
   }
-  function takeAuto() {
-    const now = Date.now();
-    let budget = GM_getValue(BUDGET, null);
-    if (!budget || budget.reset <= now || !Number.isFinite(budget.reset) || !Number.isInteger(budget.used)) {
-      budget = { reset: now + 86400000, used: 0 };
-    }
-    if (budget.used >= MAX_AUTO) return false;
-    GM_setValue(BUDGET, { reset: budget.reset, used: budget.used + 1 });
-    return true;
-  }
   function request(id, key) {
     return new Promise((resolve, reject) => {
       const uri = 'https://www.youtube.com/watch?v=' + id;
@@ -123,7 +112,7 @@
           data: JSON.stringify(payload),
           onload(res) {
             if (res.finalUrl && res.finalUrl !== API) return settle(reject, 'Unexpected Gemini response.');
-            if (res.status === 429) { stoppedUntil = Date.now() + 120000; return settle(reject, 'Gemini quota reached. Try again later.'); }
+            if (res.status === 429) { autoQuotaPaused = true; stoppedUntil = Date.now() + 120000; return settle(reject, 'Gemini quota reached. Try again later.'); }
             if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid/i.test(res.responseText || '')) {
               stoppedUntil = Infinity;
               return settle(reject, 'Gemini rejected the key. Update it in the userscript menu.');
@@ -155,7 +144,6 @@
       if (!automatic) { errors.set(id, 'Gemini is paused. Check the key or retry quota later.'); status(id); }
       return;
     }
-    if (automatic && !takeAuto()) return;
     busy = id;
     errors.delete(id);
     status(id);
@@ -171,24 +159,20 @@
       scheduleAuto();
     }
   }
+  function canAuto() {
+    return !busy && !navigating && !document.hidden && !autoQuotaPaused && GM_getValue(AUTO, false) && getKey() && stoppedUntil <= Date.now();
+  }
   function scheduleAuto() {
-    if (autoTimer || busy || document.hidden || !GM_getValue(AUTO, false) || !getKey() || stoppedUntil > Date.now()) return;
+    if (autoTimer || !canAuto()) return;
+    const page = location.href;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
-      if (busy || document.hidden || !GM_getValue(AUTO, false)) return;
-      for (const view of visible) {
+      if (page !== location.href || !canAuto()) return;
+      for (const view of seen.values()) {
         if (view.box.isConnected && !cache(view.id) && !errors.has(view.id)) { void run(view.id, true); break; }
       }
     }, 900);
   }
-  const byBox = new WeakMap();
-  const observer = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
-    for (const entry of entries) {
-      const view = byBox.get(entry.target);
-      if (view) { if (entry.isIntersecting) visible.add(view); else visible.delete(view); }
-    }
-    scheduleAuto();
-  }) : null;
 
   function mount(card, id, parent) {
     const box = node('section', 'yat-box');
@@ -211,13 +195,9 @@
     record.views.add(view);
     seen.set(card, view);
     parent.append(box);
-    byBox.set(box, view);
     status(id);
-    observer?.observe(box);
   }
   function dispose(card, view) {
-    observer?.unobserve(view.box);
-    visible.delete(view);
     view.box.remove();
     const record = listeners.get(view.id);
     record?.views.delete(view);
@@ -228,6 +208,7 @@
     seen.delete(card);
   }
   function scan() {
+    if (navigating) return;
     for (const [card, view] of seen) if (!card.isConnected || !card.contains(view.box)) dispose(card, view);
     for (const card of document.querySelectorAll(SELECTOR)) {
       if (card.parentElement?.closest(SELECTOR) || card.closest('[hidden]') || !card.getClientRects().length) continue;
@@ -252,7 +233,7 @@
     scanTimer = setTimeout(() => { scanTimer = undefined; scan(); }, 160);
   }
   GM_registerMenuCommand('Set Gemini API key', () => {
-    if (setKey()) { stoppedUntil = 0; errors.clear(); for (const id of listeners.keys()) status(id); scheduleAuto(); }
+    if (setKey()) { stoppedUntil = 0; autoQuotaPaused = false; errors.clear(); for (const id of listeners.keys()) status(id); scheduleAuto(); }
   });
   GM_registerMenuCommand('Forget Gemini API key', () => {
     if (window.confirm('Remove this script’s saved Gemini key and turn off auto previews?')) {
@@ -260,10 +241,11 @@
       GM_setValue(AUTO, false);
     }
   });
-  GM_registerMenuCommand('Toggle auto previews (off by default)', () => {
+  GM_registerMenuCommand('Toggle auto previews for loaded videos', () => {
     const enable = !GM_getValue(AUTO, false);
-    if (enable && !window.confirm('Send visible public video links to Gemini automatically, up to 30 requests every 24 hours in this browser? Gemini quota and billing may apply.')) return;
+    if (enable && !window.confirm('Automatically send public video links already loaded on the current YouTube page to Gemini? This does not scroll or play videos. Gemini quota and billing may apply.')) return;
     GM_setValue(AUTO, enable);
+    if (enable) autoQuotaPaused = false;
     window.alert(enable ? 'Auto previews on. Set a Gemini key if needed.' : 'Auto previews off.');
     scheduleAuto();
   });
@@ -284,7 +266,13 @@
   ].join(''));
   document.head.append(css);
   new MutationObserver(scheduleScan).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ['href','hidden']});
-  document.addEventListener('yt-navigate-finish', scheduleScan);
+  document.addEventListener('yt-navigate-start', () => {
+    navigating = true;
+    clearTimeout(autoTimer);
+    autoTimer = undefined;
+    for (const [card, view] of seen) dispose(card, view);
+  });
+  document.addEventListener('yt-navigate-finish', () => { navigating = false; scheduleScan(); });
   document.addEventListener('visibilitychange', scheduleAuto);
   window.addEventListener('focus', scheduleScan);
   scheduleScan();
