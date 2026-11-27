@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.0
+// @version      0.2.1
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -231,12 +231,17 @@
     for (const [card, view] of seen) if (!card.isConnected || !card.contains(view.box)) dispose(card, view);
     for (const card of document.querySelectorAll(SELECTOR)) {
       if (card.parentElement?.closest(SELECTOR) || card.closest('[hidden]') || !card.getClientRects().length) continue;
-      const title = card.querySelector('a#video-title-link,a#video-title,a.yt-lockup-metadata-view-model__title,a[href^="/watch?v="]');
+      // Prefer the actual title anchor, not the earlier thumbnail anchor.
+      const title = card.querySelector('h3 a[href],a#video-title-link,a#video-title,a.ytLockupMetadataViewModelTitle,a.yt-lockup-metadata-view-model__title') ||
+        card.querySelector('a[href^="/watch?v="]');
       const id = title && videoId(title.href), old = seen.get(card);
       if (old?.id === id) continue;
       if (old) dispose(card, old);
       if (!id || card.querySelector('[overlay-style="LIVE"],ytd-badge-supported-renderer [aria-label="Live now"]')) continue;
-      let parent = title.closest('yt-lockup-metadata-view-model,[id="details"],[id="meta"],[id="metadata"]') || card;
+      const heading = title.closest('h3');
+      let parent = title.closest('.ytLockupMetadataViewModelTextContainer,.yt-lockup-metadata-view-model__text-container') ||
+        heading?.parentElement ||
+        title.closest('yt-lockup-metadata-view-model,[id="details"],[id="meta"],[id="metadata"]') || card;
       if (!card.contains(parent)) parent = card;
       mount(card, id, parent);
     }
@@ -263,7 +268,20 @@
     scheduleAuto();
   });
 
-  const css = node('style', '', '.yat-box{box-sizing:border-box;min-width:0;margin:4px 0 0;color:var(--yt-spec-text-secondary,currentColor);font:12px/1.35 Roboto,Arial,sans-serif}.yat-box [hidden]{display:none!important}.yat-label{display:block;font-weight:700;font-size:11px}.yat-paragraph{margin:2px 0 0;overflow-wrap:anywhere}.yat-button{font:inherit;color:inherit;background:none;border:1px solid currentColor;border-radius:9px;padding:1px 6px;cursor:pointer}.yat-note{display:block;margin-top:2px}');
+  // Declare both background and foreground; YouTube's theme variables are not
+  // reliably inherited by nodes inserted into all card renderer variants.
+  const css = node('style', '', [
+    '.yat-box{box-sizing:border-box;min-width:0;max-width:100%;max-height:none;margin:5px 0 3px;text-align:start;color:#202124;font:13px/1.35 Roboto,Arial,sans-serif}',
+    '.yat-box [hidden]{display:none!important}',
+    '.yat-label{display:block;font-weight:700;font-size:11px;margin-bottom:2px}',
+    '.yat-box:has(.yat-paragraph:not([hidden])){background:#eef0f3;border-radius:6px;padding:5px 7px}',
+    '.yat-paragraph{margin:0;white-space:normal;overflow-wrap:anywhere;color:inherit}',
+    '.yat-button{font:600 12px/1.4 Roboto,Arial,sans-serif;color:#202124;background:#eef0f3;border:1px solid #a1a8b2;border-radius:9px;padding:2px 7px;cursor:pointer}',
+    '.yat-note{display:block;margin-top:2px}',
+    'html[dark] .yat-box,html[dark-theme] .yat-box{color:#f1f3f4}',
+    'html[dark] .yat-box:has(.yat-paragraph:not([hidden])),html[dark-theme] .yat-box:has(.yat-paragraph:not([hidden])){background:#262930}',
+    'html[dark] .yat-button,html[dark-theme] .yat-button{color:#f1f3f4;background:#262930;border-color:#8b929d}'
+  ].join(''));
   document.head.append(css);
   new MutationObserver(scheduleScan).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ['href','hidden']});
   document.addEventListener('yt-navigate-finish', scheduleScan);
