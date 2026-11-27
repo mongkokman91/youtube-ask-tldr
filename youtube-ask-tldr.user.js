@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.1
+// @version      0.2.2
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -24,7 +24,7 @@
 
   const SELECTOR = 'ytd-rich-item-renderer,ytd-video-renderer,ytd-grid-video-renderer,ytd-compact-video-renderer,yt-lockup-view-model';
   const API = 'https://generativelanguage.googleapis.com/v1beta/interactions';
-  const MODEL = 'gemini-3.5-flash-lite';
+  const MODEL = 'gemini-3.8-flash';
   const PREFIX = 'youtube-ask-tldr:';
   const KEY = PREFIX + 'gemini-key', AUTO = PREFIX + 'autofill', BUDGET = PREFIX + 'auto-budget';
   const MAX_AUTO = 6;
