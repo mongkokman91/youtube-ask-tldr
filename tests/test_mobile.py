@@ -28,6 +28,7 @@ window.GM_xmlhttpRequest=r=>{
   const code=window.codes?.shift() || 200;
   const response=code===200 ? {status:'completed',steps:[{type:'thought',content:[{type:'text',text:'discard'}]},{type:'model_output',content:[{type:'text',text:'A grounded video preview below the card.'}]}]} :
        {error:{message:code===403?'account blocked':'failure'}};
+  if (code===-1) return {abort(){window.aborts=(window.aborts||0)+1;}};
   realTimeout(()=>r.onload({status:code,finalUrl:r.url,responseText:JSON.stringify(response),responseHeaders:''}),5);
   return {abort(){}};
 };
@@ -82,5 +83,25 @@ with sync_playwright() as pw:
     page.locator('.yat-button:visible').click()
     page.wait_for_timeout(200)
     assert page.evaluate('requests.length')==0
+    # A 22:53:55 card is not sent. The next hangs without any manager callback;
+    # the 26-second watchdog aborts it and the third card still gets a summary.
+    long_card=card(ids[0]).replace('</a>', '<yt-thumbnail-overlay-badge-view-model>22:53:55</yt-thumbnail-overlay-badge-view-model></a>')
+    ctx,page=new(mobile+'/?',style+long_card+card(ids[1])+card(ids[2]),auto,'window.codes=[-1,200];')
+    page.get_by_text('video is over 1 hour').wait_for()
+    page.get_by_text('TL;DR queued').first.wait_for()
+    page.get_by_text('A grounded').wait_for()
+    assert page.evaluate('requests.map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in ids[1:3]]
+    assert page.evaluate('aborts')==1
+    assert page.get_by_text('timed out. Trying the next').count()==1
+    assert page.locator('ytm-rich-item-renderer').count()==3
+    assert not page.evaluate('scrolled')
+    ctx.close()
+    ctx,page=new(mobile+'/?',style+card(ids[0])+card(ids[1])+card(ids[2]),auto,'window.codes=[-1,504,200,200];')
+    page.get_by_text('timed out twice').wait_for()
+    assert page.evaluate('requests.length')==2
+    page.evaluate("menus['Resume auto TL;DRs']()")
+    page.wait_for_function('requests.length===4')
+    assert page.locator('.yat-paragraph:visible').count()==2
+    ctx.close()
     browser.close()
-print('PASS: desktop, mobile home/search renderers, automatic queue, no scroll/tab, cache, consent, retries, and quota/access pauses')
+print('PASS: desktop, mobile home/search renderers, automatic queue, no scroll/tab, cache, consent, long-video skip, hung-request watchdog, retry, and quota/access pauses')

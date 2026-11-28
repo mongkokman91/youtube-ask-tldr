@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.5
+// @version      0.2.6
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -30,12 +30,18 @@
   ].join(',');
   const TITLE = 'h3 a[href],h4 a[href],a#video-title-link,a#video-title,a.ytLockupMetadataViewModelTitle,a.yt-lockup-metadata-view-model__title,a.media-item-headline';
   const META = '.ytLockupMetadataViewModelTextContainer,.yt-lockup-metadata-view-model__text-container,.media-item-info,.media-item-details,.compact-media-item-details,.media-item-metadata,yt-lockup-metadata-view-model,ytm-lockup-metadata-view-model,[id="details"],[id="meta"],[id="metadata"]';
+  const DURATION = [
+    'yt-thumbnail-overlay-badge-view-model','yt-thumbnail-badge-view-model','.ytThumbnailOverlayBadgeViewModelHost',
+    '.ytThumbnailBadgeViewModelText','ytm-thumbnail-overlay-time-status-renderer','ytd-thumbnail-overlay-time-status-renderer',
+    '.thumbnail-overlay-time-status-renderer','.video-time','[itemprop="duration"]'
+  ].join(',');
+  const MAX_SECONDS = 3600, REQUEST_MS = 25000;
   const API = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   const MODEL = 'gemini-3.8-flash';
   const PREFIX = 'youtube-ask-tldr:';
   const KEY = PREFIX + 'gemini-key', AUTO = PREFIX + 'page-autofill';
   const seen = new Map(), listeners = new Map(), errors = new Map();
-  let busy = '', pause = '', retry = null, navigating = false, scanTimer, autoTimer, autoAt = 0;
+  let busy = '', pause = '', retry = null, navigating = false, scanTimer, autoTimer, autoAt = 0, consecutiveTimeouts = 0;
 
   function videoId(href) {
     try {
@@ -45,6 +51,16 @@
         ['www.youtube.com','m.youtube.com'].includes(url.hostname) && url.pathname === '/watch' &&
         /^[\w-]{11}$/.test(id || '') ? id : '';
     } catch { return ''; }
+  }
+  function isLong(card) {
+    for (const el of card.querySelectorAll(DURATION)) {
+      const raw = (el.getAttribute('content') || el.textContent || '').trim();
+      const time = raw.match(/^(?:(\d{1,3}):)?([0-5]?\d):([0-5]\d)$/);
+      if (time && Number(time[1] || 0) * 3600 + Number(time[2]) * 60 + Number(time[3]) > MAX_SECONDS) return true;
+      const iso = raw.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+      if (iso && Number(iso[1] || 0) * 3600 + Number(iso[2] || 0) * 60 + Number(iso[3] || 0) > MAX_SECONDS) return true;
+    }
+    return false;
   }
   function node(tag, cls, value) {
     const el = document.createElement(tag);
@@ -89,7 +105,7 @@
   }
   function autoEnabled() { return GM_getValue(AUTO, false) === true; }
   function firstUncachedView() {
-    for (const view of seen.values()) if (view.box.isConnected && !cache(view.id)) return view;
+    for (const view of seen.values()) if (isLoaded(view) && !view.long && !cache(view.id) && !errors.has(view.id)) return view;
     return null;
   }
   function status(id, first = firstUncachedView()) {
@@ -97,7 +113,7 @@
       const cached = cache(id);
       const summary = paragraph(cached?.text);
       const enabled = autoEnabled(), key = getKey();
-      const setup = !summary && view === first && (!enabled || !key);
+      const setup = !summary && !view.long && view === first && (!enabled || !key);
       view.body.textContent = summary;
       view.body.hidden = !summary;
       view.label.textContent = summary ? (cached.source === 'gemini' ? 'TL;DR · Gemini' : 'TL;DR · Saved') : '';
@@ -106,7 +122,10 @@
       view.button.textContent = key ? 'Enable auto TL;DRs' : 'Set key for auto TL;DRs';
       const error = enabled && key && !summary ? errors.get(id) : '';
       view.note.textContent = summary ? '' : busy === id ? 'Summarizing…' :
-        retry?.id === id && enabled ? retry.message : (view === first && enabled && key && pause) || error || '';
+        view.long ? 'TL;DR skipped: video is over 1 hour.' :
+        retry?.id === id && enabled ? retry.message :
+        (view === first && enabled && key && pause) ||
+        error || (enabled && key && !pause ? 'TL;DR queued' : '');
       view.note.hidden = !view.note.textContent;
       view.box.hidden = !summary && !setup && view.note.hidden;
     }
@@ -146,7 +165,7 @@
       }
       try {
         const req = GM_xmlhttpRequest({
-          method: 'POST', url: API, anonymous: true, redirect: 'error', timeout: 55000,
+          method: 'POST', url: API, anonymous: true, redirect: 'error', timeout: REQUEST_MS,
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
           data: JSON.stringify(payload),
           onload(res) {
@@ -158,7 +177,8 @@
             if (code === 403) return fail('Gemini denied access (403). Check the key’s project and free-tier access in AI Studio.', 'pause');
             if (code === 402) return fail('Gemini requires billing (402). Auto previews paused. No billing changes were made.', 'pause');
             if (code === 404) return fail('Gemini model or endpoint is unavailable (404). Auto previews paused.', 'pause');
-            if (code === 0 || code === 408 || code >= 500) return fail('Gemini is temporarily unavailable (' + code + ').', 'transient', retryDelay(res.responseHeaders, body));
+            if (code === 408 || code === 504) return fail('Gemini timed out on this video.', 'timeout');
+            if (code === 0 || code >= 500) return fail('Gemini is temporarily unavailable (' + code + ').', 'transient', retryDelay(res.responseHeaders, body));
             if (code < 200 || code >= 300) return fail('Gemini could not summarize this video (' + code + ').');
             try {
               const summary = answer(JSON.parse(body));
@@ -166,10 +186,13 @@
             } catch { return fail('Gemini returned an unreadable response.'); }
           },
           onerror: () => settle(reject, error('Could not reach Gemini.', 'transient', 15000)),
-          ontimeout: () => settle(reject, error('Gemini timed out.', 'transient', 15000)),
+          ontimeout: () => settle(reject, error('Gemini timed out on this video.', 'timeout')),
           onabort: () => settle(reject, error('Preview request stopped.', 'pause'))
         });
-        if (!finished) timer = setTimeout(() => { settle(reject, error('Gemini timed out.', 'transient', 15000)); req?.abort(); }, 58000);
+        if (!finished) timer = setTimeout(() => {
+          settle(reject, error('Gemini timed out on this video.', 'timeout'));
+          try { req?.abort?.(); } catch {}
+        }, REQUEST_MS + 1000);
       } catch { settle(reject, error('The userscript manager could not start the request.', 'pause')); }
     });
   }
@@ -180,11 +203,20 @@
     refresh();
     try {
       const value = await request(id, key);
+      consecutiveTimeouts = 0;
       GM_setValue(PREFIX + id, { text: value, source: 'gemini' });
     } catch (err) {
       const message = typeof err?.message === 'string' ? err.message : 'Could not save the preview.';
       if (key !== getKey()) return;
-      if (err?.kind === 'transient' && !isRetry && err.delay <= 120000 && page === location.href) {
+      if (err?.kind === 'timeout') {
+        consecutiveTimeouts++;
+        if (consecutiveTimeouts >= 2) {
+          pause = 'Gemini timed out twice. Auto previews paused. Resume from the userscript menu.';
+        } else {
+          errors.set(id, 'TL;DR timed out. Trying the next video.');
+          if (errors.size > 200) errors.delete(errors.keys().next().value);
+        }
+      } else if (err?.kind === 'transient' && !isRetry && err.delay <= 120000 && page === location.href) {
         retry = { id, page, at: Date.now() + err.delay, message: message + ' Retrying once shortly.' };
       } else if (err?.kind === 'transient' || err?.kind === 'pause') {
         pause = err.kind === 'transient' ? message + ' Auto previews paused. Resume from the userscript menu.' : message;
@@ -208,12 +240,13 @@
     if (!canAuto()) return;
     const page = location.href;
     if (retry && (retry.page !== page || cache(retry.id) ||
-      !Array.from(listeners.get(retry.id)?.views || []).some(isLoaded))) {
+      !Array.from(listeners.get(retry.id)?.views || []).some(view => isLoaded(view) && !view.long))) {
       retry = null;
       refresh();
     }
-    const next = retry ? Array.from(listeners.get(retry.id)?.views || []).find(isLoaded) :
-      Array.from(seen.values()).find(view => isLoaded(view) && !cache(view.id) && !errors.has(view.id));
+    const eligible = view => isLoaded(view) && !view.long && !cache(view.id) && !errors.has(view.id);
+    const next = retry ? Array.from(listeners.get(retry.id)?.views || []).find(eligible) :
+      Array.from(seen.values()).find(eligible);
     if (!next) return;
     const deadline = retry ? Math.max(Date.now() + 1, retry.at) : Date.now() + 900;
     if (autoTimer && autoAt <= deadline) return;
@@ -221,7 +254,13 @@
     autoAt = deadline;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
-      if (page !== location.href || !canAuto() || !isLoaded(next) || cache(next.id)) { scheduleAuto(); return; }
+      if (page !== location.href || !canAuto() || !eligible(next)) { scheduleAuto(); return; }
+      if (isLong(next.card)) {
+        next.long = true;
+        refresh();
+        scheduleAuto();
+        return;
+      }
       const isRetry = retry?.id === next.id;
       if (isRetry) retry = null;
       void run(next.id, isRetry);
@@ -235,12 +274,13 @@
     }
     GM_setValue(AUTO, true);
     pause = '';
+    consecutiveTimeouts = 0;
     retry = null;
     refresh();
     scheduleAuto();
   }
 
-  function mount(card, id, parent) {
+  function mount(card, id, parent, long) {
     const box = node('section', 'yat-box');
     box.setAttribute('aria-label', 'Video preview');
     const label = node('span', 'yat-label'), body = node('p', 'yat-paragraph'), button = node('button', 'yat-button','TL;DR'), note = node('span', 'yat-note');
@@ -252,7 +292,7 @@
       if (event.isTrusted) enableWithConsent();
     });
     box.append(label, body, button, note);
-    const view = { id, card, box, label, body, button, note };
+    const view = { id, card, box, label, body, button, note, long };
     let record = listeners.get(id);
     if (!record) {
       record = { views: new Set(), handle: GM_addValueChangeListener(PREFIX + id, () => status(id)) };
@@ -284,13 +324,17 @@
         Array.from(card.querySelectorAll('a[href*="/watch?"]')).find(a => videoId(a.href));
       const id = title && videoId(title.href), old = seen.get(card);
       const excluded = card.querySelector('[overlay-style="LIVE"],[data-style="LIVE"],[data-style="PRIVATE"],[data-style="UNLISTED"],[badge-style="BADGE_STYLE_TYPE_LIVE_NOW"],[badge-style="BADGE_STYLE_TYPE_PRIVATE"],[badge-style="BADGE_STYLE_TYPE_UNLISTED"],ytd-badge-supported-renderer [aria-label="Live now"]');
-      if (old?.id === id && !excluded) continue;
+      const long = !!id && !excluded && isLong(card);
+      if (old?.id === id && !excluded) {
+        if (old && old.long !== long) { old.long = long; changed = true; }
+        continue;
+      }
       if (old) { dispose(card, old); changed = true; }
       if (!id || excluded) continue;
       let parent = title.closest(META) || title.closest('h3,h4')?.parentElement ||
         card.querySelector(META) || card;
       if (!card.contains(parent) || parent.closest('a[href],button,[role="button"]')) parent = card;
-      mount(card, id, parent);
+      mount(card, id, parent, long);
       changed = true;
     }
     if (changed) refresh();
@@ -303,6 +347,7 @@
   GM_registerMenuCommand('Set Gemini API key', () => {
     if (!setKey()) return;
     pause = '';
+    consecutiveTimeouts = 0;
     retry = null;
     errors.clear();
     enableWithConsent();
@@ -324,6 +369,7 @@
     if (!autoEnabled()) return enableWithConsent();
     if (busy || retry) return;
     pause = '';
+    consecutiveTimeouts = 0;
     refresh();
     scheduleAuto();
   });
@@ -344,8 +390,8 @@
   ].join(''));
   document.head.append(css);
   new MutationObserver(records => {
-    if (records.some(({target}) => !target.closest?.('.yat-box'))) scheduleScan();
-  }).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden']});
+    if (records.some(({target}) => !(target.nodeType === 3 ? target.parentElement : target)?.closest?.('.yat-box'))) scheduleScan();
+  }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content']});
   document.addEventListener('yt-navigate-start', () => {
     navigating = true;
     clearTimeout(autoTimer);
