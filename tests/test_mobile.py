@@ -23,7 +23,7 @@ window.confirm=()=>window.consent ?? true; window.prompt=()=>'fixture-key';
 const realTimeout=window.setTimeout.bind(window);
 const epoch=Date.now.bind(Date); let offset=0;
 Date.now=()=>epoch()+offset;
-window.setTimeout=(fn,ms,...args)=>fn.name==='budgetWake' ? realTimeout(()=>{offset+=ms;fn(...args)},450) : realTimeout(fn, ms>=8000 && ms<12000 ? 350 : ms===61000 ? 450 : ms>=14000 && ms<=120000 && !window.keepWatchdog ? 50 : ms===900 ? 35 : ms,...args);
+window.setTimeout=(fn,ms,...args)=>['budgetWake','fallbackWake'].includes(fn.name) ? realTimeout(()=>{offset+=ms;fn(...args)},450) : realTimeout(fn, ms>=8000 && ms<12000 ? 350 : ms===61000 ? 450 : ms>=14000 && ms<=120000 && !window.keepWatchdog ? 50 : ms===900 ? 35 : ms,...args);
 window.GM_xmlhttpRequest=r=>{
   const data=JSON.parse(r.data);
   requests.push({data,url:r.url,key:r.headers['x-goog-api-key']});
@@ -114,6 +114,7 @@ with sync_playwright() as pw:
     assert page.evaluate('requests.map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in ids[1:4]]
     page.get_by_text('timed out').wait_for()
     assert page.evaluate('aborts')==1
+    page.wait_for_function('requests.length===4')
     page.get_by_text('temporarily unavailable (503)').wait_for()
     assert page.get_by_text('temporarily unavailable (503)').count()==1
     assert page.get_by_text('TL;DR queued').count()==0
@@ -214,5 +215,16 @@ with sync_playwright() as pw:
         assert page.evaluate('requests[1].data.input[0].processing')=={'type':'static','start_offset':'0s','end_offset':'120s','fps':0.5}
         assert page.get_by_text('[00:48]').count()==1 and page.get_by_text('[09:23]').count()==0
         ctx.close()
+    spaced=style+card(ids[1])+('<div style="height:850px"></div>')+clipcard
+    ctx,page=new(mobile+'/?',spaced,auto,f'window.codes={json.dumps([200,503,opening])};')
+    page.wait_for_function('requests.length===2')
+    page.wait_for_timeout(550)
+    assert page.evaluate('requests.length')==2
+    page.mouse.move(175,320)
+    page.mouse.wheel(0,920)
+    page.get_by_text('Opening preview').wait_for()
+    assert page.evaluate('requests.length')==3
+    assert ids[0] in page.evaluate('requests[2].data.input[0].uri')
+    ctx.close()
     browser.close()
-print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, bounded 503 retries, quota/access pauses, Mix/playlist exclusion, stale or conflicting IDs, recap grounding checks, free-tier pacing, and explicitly labeled opening fallback')
+print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, bounded 503 retries, quota/access pauses, Mix/playlist exclusion, stale or conflicting IDs, recap grounding checks, free-tier pacing, and explicitly labeled opening fallback, and retry on return to viewport')

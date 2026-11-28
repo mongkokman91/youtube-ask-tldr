@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.13
+// @version      0.2.14
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,8 @@
       summary:{type:'string', description:'One short paragraph, or an empty string when grounded is false.'}
     }, required:['grounded','summary']
   }};
-  const serviceRetries = [], starts = [];
+  const serviceRetries = [], starts = [], pending = new Map();
+  let pendingTimer;
   const WINDOW_MS = 61000, NORMAL_PER_WINDOW = 10, TOTAL_PER_WINDOW = 12, OPENING_SECONDS = 120;
   let budgetTimer, waitingForBudget = false;
   function trimWindow(list) {
@@ -108,6 +109,7 @@
       else rateLimited.clear();
       refresh();
       scheduleAuto();
+      scheduleRecovery();
     }, cooldownUntil - Date.now());
   }
 
@@ -327,41 +329,64 @@
       } catch { settle(reject, error('The userscript manager could not start the request.', 'pause')); }
     });
   }
-  async function run(view, key, seconds, retry = false) {
+  function inViewport(view) {
+    if (!isLoaded(view) || !withinShortShelf(view) || !liveView(view)) return false;
+    const {top,bottom} = view.card.getBoundingClientRect();
+    return bottom > 0 && top < window.innerHeight;
+  }
+  function resetPending() {
+    clearTimeout(pendingTimer);
+    pendingTimer = undefined;
+    pending.clear();
+  }
+  function scheduleRecovery() {
+    if (!canAuto() || !pending.size || inFlight.size >= MAX_VIDEOS) return;
+    clearTimeout(pendingTimer);
+    pendingTimer = undefined;
+    const now = Date.now(), page = location.href;
+    trimWindow(serviceRetries);
+    trimWindow(starts);
+    const budgetAt = Math.max(
+      serviceRetries.length >= 2 ? serviceRetries[0] + WINDOW_MS + 10 : now,
+      starts.length >= TOTAL_PER_WINDOW ? starts[0] + WINDOW_MS + 10 : now
+    );
+    let wake = Infinity;
+    for (const [id, item] of pending) {
+      if (item.page !== page || now > item.expires || cache(id)) { pending.delete(id); continue; }
+      if (inFlight.has(id)) continue;
+      const candidate = [...(listeners.get(id)?.views || [])].find(v => v.title === item.title && inViewport(v));
+      if (!candidate) continue;
+      const readyAt = Math.max(item.readyAt,budgetAt);
+      if (readyAt > now) { wake = Math.min(wake, readyAt); continue; }
+      pending.delete(id);
+      serviceRetries.push(now);
+      void run(candidate,getKey(),item.seconds,false,item);
+      // Recompute the request budget after every dispatched retry.
+      if (pending.size) wake = Math.min(wake, now + 30);
+      break;
+    }
+    if (wake < Infinity) pendingTimer = setTimeout(function fallbackWake() {
+      pendingTimer = undefined;
+      scheduleRecovery();
+    }, Math.max(25,wake - now));
+  }
+  async function run(view, key, seconds, retry = false, fallback = null) {
     const {id, short, title} = view;
     if (!liveView(view)) return;
     const page = location.href;
-    const eligible = () => [...(listeners.get(id)?.views || [])].some(v =>
-      v.title === title && liveView(v) && isLoaded(v) && withinShortShelf(v) &&
-      v.card.getBoundingClientRect().bottom > 0 && v.card.getBoundingClientRect().top < window.innerHeight);
     inFlight.add(id);
     status(id);
     try {
-      let value, sampled = false;
-      try { value = await request(id, key, seconds, short, title); }
-      catch (err) {
-        const clip = !short && seconds >= 300 && ['unavailable','timeout','ungrounded'].includes(err?.kind);
-        if ((!clip && err?.kind !== 'unavailable') || !eligible()) throw err;
-        // A quota retry already consumes an extra request. Don't chain it.
-        if (retry) throw err;
-        await new Promise(resolve => setTimeout(resolve, 8000 + Math.floor(Math.random() * 4000)));
-        if (page !== location.href || !canAuto() || key !== getKey() || !eligible()) throw err;
-        trimWindow(serviceRetries);
-        trimWindow(starts);
-        if (serviceRetries.length >= 2 || starts.length >= TOTAL_PER_WINDOW) throw err;
-        serviceRetries.push(Date.now());
-        value = await request(id, key, seconds, short, title, clip);
-        sampled = clip;
-      }
-      if (key === getKey()) GM_setValue(CACHE + id, { id, text:value, source:sampled ? 'opening' : 'gemini' });
-    } catch (err) {
-      if (key !== getKey()) return;
+      const value = await request(id, key, seconds, short, title, !!fallback?.clip);
+      if (key === getKey()) GM_setValue(CACHE + id, { id, text:value, source:fallback?.clip ? 'opening' : 'gemini' });    } catch (err) {
+      if (key !== getKey() || page !== location.href || navigating) return;
       if (err?.kind === 'rate') {
         if (retry) {
           pause ||= 'Gemini’s per-minute limit is still busy (429). Resume from the userscript menu later.';
           clearCooldown();
         } else if (!pause) {
-          if (!limitedPage || limitedPage === page) rateLimited.add(id);
+          if (!fallback && (!limitedPage || limitedPage === page)) rateLimited.add(id);
+          if (fallback) errors.set(id,'Gemini hit its limit on this retry.');
           cooldown(err.delay, page);
         }
       } else {
@@ -369,7 +394,15 @@
         if (err?.kind === 'pause') {
           pause ||= message;
           clearCooldown();
-        } else errors.set(id, message);
+        } else {
+          errors.set(id, message);
+          const clip = !short && seconds >= 300 && ['unavailable','timeout','ungrounded'].includes(err?.kind);
+          if (!retry && !fallback && (clip || err?.kind === 'unavailable')) {
+            if (pending.size >= 30) pending.delete(pending.keys().next().value);
+            const now = Date.now();
+            pending.set(id,{page,title,seconds,clip,readyAt:now + 8000 + Math.floor(Math.random()*4000),expires:now + 5*60000});
+          }
+        }
       }
     } finally {
       inFlight.delete(id);
@@ -377,6 +410,7 @@
       status(id);
       if (pause || cooldownUntil) refresh();
       if (recovery) scheduleAuto();
+      scheduleRecovery();
     }
   }
   function canAuto() {
@@ -448,7 +482,7 @@
   window.addEventListener('wheel', noteGesture, {passive: true, capture: true});
   window.addEventListener('touchmove', noteGesture, {passive: true, capture: true});
   window.addEventListener('keydown', event => {
-    if (['ArrowDown','PageDown','End',' '].includes(event.key) &&
+    if (['ArrowDown','ArrowUp','PageDown','PageUp','End','Home',' '].includes(event.key) &&
         !event.target?.closest?.('input,textarea,select,button,[contenteditable]')) noteGesture(event);
   }, true);
   const shelfPositions = new WeakMap();
@@ -464,7 +498,9 @@
       sideways = offset !== (shelfPositions.get(target) || 0);
       shelfPositions.set(target, offset);
     }
-    if (!recentGesture || (!down && !sideways)) return;
+    if (!recentGesture) return;
+    scheduleRecovery();
+    if (!down && !sideways) return;
     scrollPermit = Date.now() + 7000;
     clearTimeout(autoTimer);
     autoTimer = undefined;
@@ -542,6 +578,7 @@
     }
     if (changed) refresh();
     scheduleAuto();
+    scheduleRecovery();
   }
   function scheduleScan() {
     if (scanTimer) return;
@@ -551,12 +588,14 @@
     if (!setKey()) return;
     pause = '';
     clearCooldown();
+    resetPending();
     errors.clear();
     enableWithConsent();
   });
   GM_registerMenuCommand('Forget Gemini API key', () => {
     if (!window.confirm('Remove this script’s saved Gemini key and turn off auto previews?')) return;
     clearCooldown();
+    resetPending();
     GM_deleteValue(KEY);
     GM_setValue(AUTO, false);
     refresh();
@@ -570,6 +609,7 @@
     if (!autoEnabled()) return enableWithConsent();
     pause = '';
     clearCooldown();
+    resetPending();
     errors.clear();
     resumeWave = true;
     refresh();
@@ -597,6 +637,7 @@
   }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content','title','aria-label','content-type']});
   document.addEventListener('yt-navigate-start', () => {
     navigating = true;
+    resetPending();
     cancelBudgetWake();
     recovery = false;
     rateLimited.clear();
@@ -611,7 +652,7 @@
   });
   document.addEventListener('yt-navigate-finish', () => { navigating = false; scheduleScan(); });
   window.addEventListener('popstate', () => { navigating = false; scheduleScan(); });
-  document.addEventListener('visibilitychange', scheduleAuto);
+  document.addEventListener('visibilitychange', () => { scheduleAuto(); scheduleRecovery(); });
   window.addEventListener('focus', scheduleScan);
   scheduleScan();
 })();
