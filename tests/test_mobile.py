@@ -6,9 +6,9 @@ PREFIX='youtube-ask-tldr:'
 mobile='https://m.youtube.com'
 desktop='https://www.youtube.com'
 ids=[f'video{i:06}' for i in range(1,10)]
-card=lambda id:f'<ytm-rich-item-renderer><yt-lockup-view-model><a href="/watch?v={id}"><div class="yt-lockup-metadata-view-model__text-container"><h3>{id}</h3></div></a></yt-lockup-view-model></ytm-rich-item-renderer>'
+card=lambda id:f'<ytm-rich-item-renderer><yt-lockup-view-model><a href="/watch?v={id}"><div class="yt-lockup-metadata-view-model__text-container"><h3>Video sample number {id}</h3></div></a></yt-lockup-view-model></ytm-rich-item-renderer>'
 search=lambda id:f'<ytm-video-with-context-renderer><a href="https://www.youtube.com/watch?v={id}">thumb</a><div class="media-item-info"><h3 class="media-item-headline">Mobile search</h3></div></ytm-video-with-context-renderer>'
-oldcard=lambda id:f'<ytd-rich-item-renderer><yt-lockup-view-model><a href="/watch?v=Ignored1234">thumb</a><div class="ytLockupMetadataViewModelTextContainer"><h3><a id="video-title-link" href="/watch?v={id}">Desktop</a></h3></div></yt-lockup-view-model></ytd-rich-item-renderer>'
+oldcard=lambda id:f'<ytd-rich-item-renderer><yt-lockup-view-model><a href="/watch?v={id}">thumb</a><div class="ytLockupMetadataViewModelTextContainer"><h3><a id="video-title-link" href="/watch?v={id}">Desktop</a></h3></div></yt-lockup-view-model></ytd-rich-item-renderer>'
 style='<style>ytm-rich-item-renderer,ytm-video-with-context-renderer,ytd-rich-item-renderer,yt-lockup-view-model {display:block;padding:8px}</style>'
 body=style+card(ids[0])+search(ids[1])+search(ids[1])+''.join(card(i) for i in ids[2:])+ '<ytm-rich-item-renderer><a href="https://evil.example/watch?v=Ignored1234">ad</a></ytm-rich-item-renderer><ytm-rich-item-renderer><a href="/shorts/">short</a></ytm-rich-item-renderer><ytm-rich-item-renderer><a href="/watch?v=Ignored1234" data-style="LIVE">live</a></ytm-rich-item-renderer>'
 mock="""
@@ -21,16 +21,16 @@ window.GM_addValueChangeListener=()=>1; window.GM_removeValueChangeListener=()=>
 window.GM_registerMenuCommand=(n,f)=>menus[n]=f;
 window.confirm=()=>window.consent ?? true; window.prompt=()=>'fixture-key';
 const realTimeout=window.setTimeout.bind(window);
-window.setTimeout=(fn,ms,...args)=>realTimeout(fn, ms===61000 ? 450 : ms>=14000 && ms<=120000 ? 50 : ms===900 ? 35 : ms,...args);
+window.setTimeout=(fn,ms,...args)=>realTimeout(fn, ms>=8000 && ms<12000 ? 350 : ms===61000 ? 450 : ms>=14000 && ms<=120000 && !window.keepWatchdog ? 50 : ms===900 ? 35 : ms,...args);
 window.GM_xmlhttpRequest=r=>{
   const data=JSON.parse(r.data);
   requests.push({data,url:r.url,key:r.headers['x-goog-api-key']});
   const entry=window.codes?.shift() || 200;
   const code=typeof entry==='number' ? entry : entry.status;
-  const response=code===200 ? {status:'completed',steps:[{type:'thought',content:[{type:'text',text:'discard'}]},{type:'model_output',content:[{type:'text',text:'A grounded video preview below the card.'}]}]} :
+  const response=code===200 ? {status:'completed',steps:[{type:'thought',content:[{type:'text',text:'discard'}]},{type:'model_output',content:[{type:'text',text:JSON.stringify(entry.result || {grounded:true,summary:'A grounded video preview below the card.'})}]}]} :
        {error:entry.error || {message:code===403?'account blocked':'failure'}};
   if (code===-1) return {abort(){window.aborts=(window.aborts||0)+1;}};
-  realTimeout(()=>r.onload({status:code,finalUrl:r.url,responseText:JSON.stringify(response),responseHeaders:''}),5);
+  realTimeout(()=>r.onload({status:code,finalUrl:r.url,responseText:JSON.stringify(response),responseHeaders:''}),entry.delay || 5);
   return {abort(){}};
 };
 """
@@ -106,15 +106,16 @@ with sync_playwright() as pw:
     # No card waits for the 503 or a stuck request. All start before the
     # timeout watchdog fires and the successful card renders independently.
     long_card=card(ids[0]).replace('</a>', '<yt-thumbnail-overlay-badge-view-model>22:53:55</yt-thumbnail-overlay-badge-view-model></a>')
-    ctx,page=new(mobile+'/?',style+long_card+card(ids[1])+card(ids[2])+card(ids[3]),auto,'window.codes=[-1,503,200];')
+    ctx,page=new(mobile+'/?',style+long_card+card(ids[1])+card(ids[2])+card(ids[3]),auto,'window.codes=[-1,503,200,503];')
     page.get_by_text('video is over 1 hour').wait_for()
     page.get_by_text('A grounded').wait_for()
     assert page.evaluate('requests.map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in ids[1:4]]
     page.get_by_text('timed out').wait_for()
     assert page.evaluate('aborts')==1
+    page.get_by_text('temporarily unavailable (503)').wait_for()
     assert page.get_by_text('temporarily unavailable (503)').count()==1
     assert page.get_by_text('TL;DR queued').count()==0
-    assert page.evaluate('requests.length')==3
+    assert page.evaluate('requests.length')==4
     assert not page.evaluate('scrolled')
     ctx.close()
     short=card(ids[0]).replace('</a>', '<yt-thumbnail-overlay-badge-view-model>2:00</yt-thumbnail-overlay-badge-view-model></a>')
@@ -164,5 +165,42 @@ with sync_playwright() as pw:
     page.wait_for_function('requests.length===3')
     assert page.evaluate('requests.at(-1).data.input[0].uri')==desktop+'/watch?v='+sb
     ctx.close()
+    product=card(ids[0]).replace(f'Video sample number {ids[0]}','AULA neos 75 | HADES')
+    mix=card(ids[1]).replace(f'/watch?v={ids[1]}',f'/watch?v={ids[1]}&list=RD{ids[1]}')
+    conflict=oldcard(ids[2]).replace(f'/watch?v={ids[2]}">thumb',f'/watch?v={ids[3]}">thumb')
+    playlist=f'<yt-lockup-view-model content-type="PLAYLIST"><h3><a href="/watch?v={ids[4]}&list=PLtest">Mix</a></h3></yt-lockup-view-model>'
+    legacy=auto+f'''localStorage.setItem('{PREFIX}{ids[0]}',JSON.stringify({{text:"Loupedeck stale recap",source:"gemini"}}));'''
+    wrong={"status":200,"result":{"grounded":True,"summary":"Loupedeck Live S macro keypad has a touch panel."}}
+    good={"status":200,"result":{"grounded":True,"summary":"The AULA Neos75 has a compact keyboard layout [11] and a case [99:99]."}}
+    for result,want in [(wrong,False),(good,True),({"status":200,"result":{"grounded":False,"summary":"Invented output"}},False)]:
+        ctx,page=new(mobile+'/?',style+product+mix+conflict+playlist,legacy,f'window.codes={json.dumps([result])};')
+        page.get_by_text('Neos75 has a compact keyboard' if want else 'No reliable preview').wait_for()
+        assert page.evaluate('requests.length')==1
+        assert page.locator('.yat-box').count()==1
+        assert page.get_by_text('Loupedeck').count()==0
+        if want:
+            assert page.locator('.yat-paragraph').inner_text().count('[00:11]')==1
+            assert '[99:99]' not in page.locator('.yat-paragraph').inner_text()
+        ctx.close()
+    ctx,page=new(mobile+'/?',style+card(ids[0])+card(ids[1]),auto,'window.codes=[503,200,200];')
+    page.get_by_text('A grounded').wait_for()
+    page.wait_for_function('requests.length===3')
+    assert page.evaluate('requests.map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in [ids[0],ids[1],ids[0]]]
+    ctx.close()
+    ctx,page=new(mobile+'/?',style+card(ids[0])+card(ids[1]),auto,'window.codes=[503,200];')
+    page.get_by_text('A grounded').wait_for()
+    page.evaluate("document.querySelector('ytm-rich-item-renderer').remove()")
+    page.wait_for_timeout(600)
+    assert page.evaluate('requests.length')==2
+    ctx.close()
+    slow={"status":200,"delay":500,"result":{"grounded":True,"summary":"Only belongs to the original video."}}
+    ctx,page=new(mobile+'/?',style+card(ids[0]),auto,f'window.keepWatchdog=true;window.codes={json.dumps([slow])};')
+    page.wait_for_function('requests.length===1')
+    page.evaluate("(url)=>document.querySelector('a').href=url",'/watch?v='+ids[1])
+    page.wait_for_timeout(700)
+    assert page.get_by_text('Only belongs to the original video').count()==0
+    assert page.evaluate("(key)=>JSON.parse(localStorage.getItem(key)).text",PREFIX+"grounded-v1:"+ids[0])=="Only belongs to the original video."
+    assert page.evaluate('requests.length')==1
+    ctx.close()
     browser.close()
-print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, 503 isolation, and quota/access pauses')
+print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, bounded 503 retries, quota/access pauses, Mix/playlist exclusion, stale or conflicting IDs, and recap grounding checks')
