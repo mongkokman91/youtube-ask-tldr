@@ -10,7 +10,7 @@ card=lambda id:f'<ytm-rich-item-renderer><yt-lockup-view-model><a href="/watch?v
 search=lambda id:f'<ytm-video-with-context-renderer><a href="https://www.youtube.com/watch?v={id}">thumb</a><div class="media-item-info"><h3 class="media-item-headline">Mobile search</h3></div></ytm-video-with-context-renderer>'
 oldcard=lambda id:f'<ytd-rich-item-renderer><yt-lockup-view-model><a href="/watch?v=Ignored1234">thumb</a><div class="ytLockupMetadataViewModelTextContainer"><h3><a id="video-title-link" href="/watch?v={id}">Desktop</a></h3></div></yt-lockup-view-model></ytd-rich-item-renderer>'
 style='<style>ytm-rich-item-renderer,ytm-video-with-context-renderer,ytd-rich-item-renderer,yt-lockup-view-model {display:block;padding:8px}</style>'
-body=style+card(ids[0])+search(ids[1])+search(ids[1])+''.join(card(i) for i in ids[2:])+ '<ytm-rich-item-renderer><a href="https://evil.example/watch?v=Ignored1234">ad</a></ytm-rich-item-renderer><ytm-rich-item-renderer><a href="/shorts/Ignored1234">short</a></ytm-rich-item-renderer><ytm-rich-item-renderer><a href="/watch?v=Ignored1234" data-style="LIVE">live</a></ytm-rich-item-renderer>'
+body=style+card(ids[0])+search(ids[1])+search(ids[1])+''.join(card(i) for i in ids[2:])+ '<ytm-rich-item-renderer><a href="https://evil.example/watch?v=Ignored1234">ad</a></ytm-rich-item-renderer><ytm-rich-item-renderer><a href="/shorts/">short</a></ytm-rich-item-renderer><ytm-rich-item-renderer><a href="/watch?v=Ignored1234" data-style="LIVE">live</a></ytm-rich-item-renderer>'
 mock="""
 window.requests=[]; window.menus={}; window.scrolled=false; window.scrollTo=window.scrollBy=()=>{window.scrolled=true};
 const read=k=>JSON.parse(localStorage.getItem(k) || 'null');
@@ -124,6 +124,26 @@ with sync_playwright() as pw:
     assert page.evaluate('requests.length')==12
     assert page.evaluate('requests.slice(-2).map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in twelve[-2:]]
     assert page.get_by_text('TL;DR queued').count()==0
+    ctx.close()
+    sa,sb,sc='short000001','short000002','short000003'
+    tall=f'<ytm-shorts-lockup-view-model-v2><a href="/shorts/{sa}?feature=share"><h3>Short A</h3></a></ytm-shorts-lockup-view-model-v2>'
+    second=f'<ytm-shorts-lockup-view-model><a href="/shorts/{sb}"><h3>Short B</h3></a></ytm-shorts-lockup-view-model>'
+    third=f'<ytd-reel-item-renderer><a href="https://m.youtube.com/shorts/{sc}"><h3>Short C</h3></a></ytd-reel-item-renderer>'
+    shelf='<style>ytm-reel-shelf-renderer{display:flex;overflow-x:auto;width:240px}ytm-reel-shelf-renderer> *{display:block;flex:0 0 240px}</style>'
+    html=style+shelf+f'<ytm-reel-shelf-renderer>{tall}{second}</ytm-reel-shelf-renderer>'+f'<ytd-rich-item-renderer>{third}</ytd-rich-item-renderer>'+card(sa)
+    ctx,page=new(mobile+'/?',html,auto)
+    page.wait_for_function('requests.length===2')
+    page.wait_for_timeout(300)
+    assert page.locator('.yat-short').count()==3
+    assert page.locator('a .yat-short').count()==0
+    assert page.locator('.yat-short .yat-paragraph:visible').count()==2
+    reqs=page.evaluate('requests.map(r=>r.data.input[0])')
+    assert [r['uri'] for r in reqs]==[desktop+'/watch?v='+i for i in [sa,sc]]
+    assert all('processing' not in r for r in reqs)
+    page.mouse.move(110,25)
+    page.mouse.wheel(255,0)
+    page.wait_for_function('requests.length===3')
+    assert page.evaluate('requests.at(-1).data.input[0].uri')==desktop+'/watch?v='+sb
     ctx.close()
     browser.close()
 print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, 503 isolation, and quota/access pauses')
