@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.7
+// @version      0.2.8
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -35,13 +35,15 @@
     '.ytThumbnailBadgeViewModelText','ytm-thumbnail-overlay-time-status-renderer','ytd-thumbnail-overlay-time-status-renderer',
     '.thumbnail-overlay-time-status-renderer','.video-time','[itemprop="duration"]'
   ].join(',');
-  const MAX_SECONDS = 3600, REQUEST_MS = 25000;
+  const MAX_SECONDS = 3600, REQUEST_MS = 25000, MAX_VIDEOS = 10;
   const API = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   const MODEL = 'gemini-3.8-flash';
   const PREFIX = 'youtube-ask-tldr:';
   const KEY = PREFIX + 'gemini-key', AUTO = PREFIX + 'page-autofill';
   const seen = new Map(), listeners = new Map(), errors = new Map();
   const inFlight = new Set();
+  let batchPage = '', firstWave = true, scrollPermit = 0, gestureAt = 0, resumeWave = false;
+  let scrollTop = window.scrollY;
   let pause = '', navigating = false, scanTimer, autoTimer;
 
   function videoId(href) {
@@ -208,26 +210,63 @@
   function isLoaded(view) {
     return view.card.isConnected && !view.card.closest('[hidden],[aria-hidden="true"]') && view.card.getClientRects().length > 0;
   }
+  function nearViewport(view) {
+    const {top, bottom} = view.card.getBoundingClientRect();
+    return bottom > 0 && top < window.innerHeight * 1.5;
+  }
   function scheduleAuto() {
     if (autoTimer || !canAuto()) return;
     const page = location.href;
+    if (batchPage === page && !firstWave && !resumeWave && Date.now() > scrollPermit) return;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
       if (!canAuto()) return;
       if (page !== location.href) { scheduleAuto(); return; }
+      if (batchPage !== page) { batchPage = page; firstWave = true; scrollPermit = 0; }
+      const initial = firstWave;
+      if (!initial && !resumeWave && Date.now() > scrollPermit) return;
       const key = getKey(), ids = new Set();
+      let hasLoaded = false;
       for (const view of seen.values()) {
-        if (!isLoaded(view) || view.long || inFlight.has(view.id) || cache(view.id) || errors.has(view.id)) continue;
+        if (!isLoaded(view)) continue;
+        hasLoaded = true;
+        if ((!initial && !nearViewport(view)) || view.long || inFlight.has(view.id) || cache(view.id) || errors.has(view.id)) continue;
         if (isLong(view.card)) {
           view.long = true;
           status(view.id);
           continue;
         }
         ids.add(view.id);
+        if (ids.size >= MAX_VIDEOS) break;
       }
-      for (const id of ids) void run(id, key);
+      if (hasLoaded) firstWave = false;
+      if (ids.size) {
+        scrollPermit = 0;
+        gestureAt = 0;
+        resumeWave = false;
+        for (const id of ids) void run(id, key);
+      }
     }, 250);
   }
+  function noteGesture(event) {
+    if (event.isTrusted) gestureAt = Date.now();
+  }
+  window.addEventListener('wheel', noteGesture, {passive: true, capture: true});
+  window.addEventListener('touchmove', noteGesture, {passive: true, capture: true});
+  window.addEventListener('keydown', event => {
+    if (['ArrowDown','PageDown','End',' '].includes(event.key) &&
+        !event.target?.closest?.('input,textarea,select,button,[contenteditable]')) noteGesture(event);
+  }, true);
+  window.addEventListener('scroll', () => {
+    const nextTop = window.scrollY;
+    const userScrolled = nextTop > scrollTop && Date.now() - gestureAt < 2500;
+    scrollTop = nextTop;
+    if (!userScrolled) return;
+    scrollPermit = Date.now() + 7000;
+    clearTimeout(autoTimer);
+    autoTimer = undefined;
+    scheduleAuto();
+  }, {passive: true});
   function enableWithConsent() {
     if (!getKey() && !setKey()) return;
     if (!autoEnabled() && !window.confirm('Auto TL;DRs send public video links from your current YouTube page to Gemini. Use a Free tier key if you want no charges. Enable automatic previews?')) {
@@ -236,6 +275,7 @@
     }
     GM_setValue(AUTO, true);
     pause = '';
+    resumeWave = true;
     refresh();
     scheduleAuto();
   }
@@ -325,6 +365,7 @@
     if (!autoEnabled()) return enableWithConsent();
     pause = '';
     errors.clear();
+    resumeWave = true;
     refresh();
     scheduleAuto();
   });
@@ -349,6 +390,11 @@
   }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content']});
   document.addEventListener('yt-navigate-start', () => {
     navigating = true;
+    batchPage = '';
+    firstWave = true;
+    scrollPermit = 0;
+    resumeWave = false;
+    gestureAt = 0;
     clearTimeout(autoTimer);
     autoTimer = undefined;
     for (const [card, view] of seen) dispose(card, view);

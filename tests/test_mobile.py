@@ -98,5 +98,25 @@ with sync_playwright() as pw:
     assert page.evaluate('requests.length')==3
     assert not page.evaluate('scrolled')
     ctx.close()
+    twelve=[f'burst{i:06}' for i in range(12)]
+    ctx,page=new(mobile+'/?',style+'<style>ytm-rich-item-renderer{height:240px}</style>'+''.join(map(card,twelve)),auto,'window.codes=Array(10).fill(-1);')
+    page.wait_for_function('requests.length===10')
+    page.wait_for_timeout(350)
+    assert page.evaluate('requests.length')==10, 'ten videos per page, no second wave'
+    assert page.evaluate('aborts')==10, 'all ten started independently'
+    page.evaluate('document.scrollingElement.scrollTop=1800')
+    page.wait_for_timeout(400)
+    assert page.evaluate('requests.length')==10,'programmatic scroll does not unlock a batch'
+    cdp=ctx.new_cdp_session(page)
+    cdp.send('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[{'x':150,'y':405}]})
+    for y in [370,310,240,160,85,45]:
+        cdp.send('Input.dispatchTouchEvent', {'type':'touchMove','touchPoints':[{'x':150,'y':y}]})
+    cdp.send('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]})
+    page.wait_for_function('requests.length===12')
+    page.wait_for_timeout(400)
+    assert page.evaluate('requests.length')==12
+    assert page.evaluate('requests.slice(-2).map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in twelve[-2:]]
+    assert page.get_by_text('TL;DR queued').count()==0
+    ctx.close()
     browser.close()
-print('PASS: desktop, mobile home/search renderers, simultaneous automatic requests, no scroll/tab, cache, consent, long-video skip, hung-request watchdog, 503 isolation, and quota/access pauses')
+print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, 503 isolation, and quota/access pauses')
