@@ -58,7 +58,7 @@ with sync_playwright() as pw:
     assert page.locator('.yat-button:visible').count()==0
     assert page.locator('a .yat-box').count()==0
     assert page.locator('.media-item-info .yat-paragraph:visible').count()==2
-    assert page.evaluate("requests.every(x=>x.url==='https://generativelanguage.googleapis.com/v1beta/interactions' && x.key==='fixture-key' && x.data.store===false && x.data.model==='gemini-3.8-flash')")
+    assert page.evaluate("requests.every(x=>x.url==='https://generativelanguage.googleapis.com/v1beta/interactions' && x.key==='fixture-key' && x.data.store===false && x.data.model==='gemini-3.5-flash-lite')")
     assert page.evaluate('requests.map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in ids]
     assert not page.evaluate('scrolled')
     assert len(ctx.pages)==1 and page.url.startswith(mobile)
@@ -97,6 +97,13 @@ with sync_playwright() as pw:
     assert page.get_by_text('TL;DR queued').count()==0
     assert page.evaluate('requests.length')==3
     assert not page.evaluate('scrolled')
+    ctx.close()
+    short=card(ids[0]).replace('</a>', '<yt-thumbnail-overlay-badge-view-model>2:00</yt-thumbnail-overlay-badge-view-model></a>')
+    interview=card(ids[1]).replace('</a>', '<yt-thumbnail-overlay-badge-view-model>35:34</yt-thumbnail-overlay-badge-view-model></a>')
+    ctx,page=new(mobile+'/?',style+short+interview,auto)
+    page.wait_for_function('requests.length===2')
+    assert page.evaluate('requests[0].data.input[0].processing === undefined')
+    assert page.evaluate("requests[1].data.input[0].processing === 'agentic'")
     ctx.close()
     twelve=[f'burst{i:06}' for i in range(12)]
     ctx,page=new(mobile+'/?',style+'<style>ytm-rich-item-renderer{height:240px}</style>'+''.join(map(card,twelve)),auto,'window.codes=Array(10).fill(-1);')
