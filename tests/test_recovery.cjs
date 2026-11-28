@@ -6,7 +6,7 @@ const full = fs.readFileSync(process.argv[2] || path.join(__dirname,'../youtube-
 const fixture = full.slice(0,full.indexOf('  // Declare both background')) + `
   liveView = () => true; status = () => {}; refresh = () => {};
   isLoaded = () => true; nearViewport = () => true;
-  globalThis.test = { run, seen, inFlight, pending, listeners, scheduleAuto, scheduleRecovery, fitMobileShort,
+  globalThis.test = { run, seen, inFlight, pending, listeners, scheduleAuto, scheduleRecovery, fitMobileShort, usefulLead, cache,
     get pause() { return pause; }, set firstWave(x) { firstWave=x; } };
 })();`;
 function harness(responses) {
@@ -57,6 +57,13 @@ function harness(responses) {
   const stubborn=harness([503,503,200]);stubborn.test.firstWave=false;
   await stubborn.test.run(stubborn.register('el6Bvdjkyj0'),'fixture-key',1675);
   await stubborn.tick(75000);assert.equal(stubborn.payloads.length,2);
+  const stalin=harness([]);
+  const vague="Stalin's deep hostility toward Poland stemmed from historical failures, geopolitics, and political tensions.";
+  const concrete="The short links Stalin's hostility to the Red Army's 1920 defeat at Warsaw and Soviet ambitions in Eastern Europe.";
+  stalin.data.set('youtube-ask-tldr:grounded-v1:csp54UsMBJM',{id:'csp54UsMBJM',text:vague});
+  assert.equal(stalin.test.cache('csp54UsMBJM'),null);
+  assert.equal(stalin.test.usefulLead(concrete),true);
+  assert.equal(stalin.test.usefulLead('The video explores various topics and gives valuable insights.'),false);
   const layout=harness([]);
   const labeled=[];
   const element=(name,parentElement)=>({parentElement,setAttribute:(key)=>labeled.push([name,key])});
