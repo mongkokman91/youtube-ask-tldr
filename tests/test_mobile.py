@@ -31,6 +31,7 @@ window.GM_xmlhttpRequest=r=>{
   const code=typeof entry==='number' ? entry : entry.status;
   const response=code===200 ? {status:'completed',steps:[{type:'thought',content:[{type:'text',text:'discard'}]},{type:'model_output',content:[{type:'text',text:JSON.stringify(entry.result || {grounded:true,summary:'A grounded video preview below the card.'})}]}]} :
        {error:entry.error || {message:code===403?'account blocked':'failure'}};
+  if (code===-2 || code===-3) {realTimeout(()=>code===-2 ? r.onabort() : r.onerror(),5); return {abort(){}};}
   if (code===-1) return {abort(){window.aborts=(window.aborts||0)+1;}};
   realTimeout(()=>r.onload({status:code,finalUrl:r.url,responseText:JSON.stringify(response),responseHeaders:''}),entry.delay || 5);
   return {abort(){}};
@@ -226,5 +227,13 @@ with sync_playwright() as pw:
     assert page.evaluate('requests.length')==3
     assert ids[0] in page.evaluate('requests[2].data.input[0].uri')
     ctx.close()
+    # Manager abort and transport failure stay local to the failed card.
+    # Both get one bounded retry and never stop other cards or request billing.
+    for failure in [-2,-3,502]:
+        ctx,page=new(mobile+'/?',style+card(ids[0])+card(ids[1]),auto,f'window.codes=[{failure},200,200];')
+        page.wait_for_function('requests.length===3 && document.querySelectorAll(".yat-paragraph:not([hidden])").length===2')
+        assert page.evaluate('requests.map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in [ids[0],ids[1],ids[0]]]
+        assert page.get_by_text('paused').count()==0
+        ctx.close()
     browser.close()
 print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, bounded 503 retries, quota/access pauses, Mix/playlist exclusion, stale or conflicting IDs, recap grounding checks, free-tier pacing, and explicitly labeled opening fallback, and retry on return to viewport')

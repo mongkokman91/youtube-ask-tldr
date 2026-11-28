@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.14
+// @version      0.2.15
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -311,16 +311,16 @@
             if (code === 404) return fail('Gemini model or endpoint is unavailable (404). Auto previews paused.', 'pause');
             if (code === 503) return fail('Gemini temporarily unavailable (503) for this video.', 'unavailable');
             if (code === 408 || code === 504) return fail('Gemini timed out on this video.', 'timeout');
-            if (code === 0 || code >= 500) return fail('Gemini temporarily unavailable (' + code + ') for this video.');
+            if (code === 0 || code >= 500) return fail('Gemini temporarily unavailable (' + code + ') for this video.', 'unavailable');
             if (code < 200 || code >= 300) return fail('Gemini could not summarize this video (' + code + ').');
             try {
               const summary = answer(JSON.parse(body), title, opening ? OPENING_SECONDS : seconds);
               return summary ? settle(resolve, summary) : fail('No reliable preview available.', 'ungrounded');
             } catch { return fail('Gemini returned an unreadable response.'); }
           },
-          onerror: () => settle(reject, error('Could not reach Gemini for this video.')),
+          onerror: () => settle(reject, error('Could not reach Gemini for this video.', 'unavailable')),
           ontimeout: () => settle(reject, error('Gemini timed out on this video.', 'timeout')),
-          onabort: () => settle(reject, error('Preview request stopped.', 'pause'))
+          onabort: () => settle(reject, error('Gemini request was interrupted for this video.', 'unavailable'))
         });
         if (!finished) timer = setTimeout(() => {
           settle(reject, error('Gemini timed out on this video.', 'timeout'));
@@ -409,7 +409,7 @@
       // Other cards never wait for this one, even if Google times out.
       status(id);
       if (pause || cooldownUntil) refresh();
-      if (recovery) scheduleAuto();
+      scheduleAuto();
       scheduleRecovery();
     }
   }
@@ -463,16 +463,19 @@
           continue;
         }
         if (!ids.has(view.id)) ids.set(view.id, {seconds:videoSeconds(view.card), view});
-        if (ids.size >= Math.max(1,slots)) break;
+        if (ids.size > slots) break;
       }
       if (!slots && ids.size) { waitForBudget(page); return; }
       if (recovering) { recovery = false; rateLimited.clear(); }
       if (hasLoaded) firstWave = false;
       if (ids.size) {
+        const hasMore = ids.size > slots;
+        const gestureWave = !initial && !recovering;
         scrollPermit = 0;
         gestureAt = 0;
-        resumeWave = false;
-        for (const media of ids.values()) void run(media.view, key, media.seconds, recovering);
+        resumeWave = gestureWave && hasMore;
+        for (const media of [...ids.values()].slice(0, slots)) void run(media.view, key, media.seconds, recovering);
+        if (resumeWave) scheduleAuto();
       }
     }, 250);
   }
@@ -502,6 +505,7 @@
     scheduleRecovery();
     if (!down && !sideways) return;
     scrollPermit = Date.now() + 7000;
+    if (inFlight.size >= MAX_VIDEOS) resumeWave = true;
     clearTimeout(autoTimer);
     autoTimer = undefined;
     scheduleAuto();
