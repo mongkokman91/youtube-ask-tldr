@@ -171,18 +171,19 @@ with sync_playwright() as pw:
     ctx.close()
     # Reproduce the Android Home overlap: the label fits, but native fixed
     # shelf/card heights crop the recap and let the next upload cover it.
-    clipped='<style>ytm-reel-shelf-renderer{height:300px;max-height:300px;overflow:hidden}ytm-shorts-lockup-view-model-v2{height:300px;max-height:300px;overflow:hidden}ytm-shorts-lockup-view-model-v2>a{display:block;height:274px}</style>'
-    fixture=style+shelf+clipped+f'<ytm-reel-shelf-renderer>{tall}{second}</ytm-reel-shelf-renderer>'+card(ids[0])
+    clipped='<style>ytm-rich-section-renderer{display:block;height:300px;max-height:300px;overflow:hidden}ytm-reel-shelf-renderer{height:300px;max-height:300px;overflow:hidden}ytm-shorts-lockup-view-model-v2{height:300px;max-height:300px;overflow:hidden}ytm-shorts-lockup-view-model-v2>a{display:block;height:274px}</style>'
+    fixture=style+shelf+clipped+f'<ytm-rich-section-renderer><ytm-reel-shelf-renderer>{tall}{second}</ytm-reel-shelf-renderer></ytm-rich-section-renderer>'+card(ids[0])
     ctx,page=new(mobile+'/?',fixture,auto)
     page.locator('.yat-short .yat-paragraph:visible').first.wait_for()
     bounds=page.evaluate('''() => {
       const p=document.querySelector('.yat-short .yat-paragraph').getBoundingClientRect();
       const s=document.querySelector('ytm-reel-shelf-renderer').getBoundingClientRect();
       const c=document.querySelector('ytm-shorts-lockup-view-model-v2').getBoundingClientRect();
+      const rail=document.querySelector('ytm-rich-section-renderer').getBoundingClientRect();
       const next=document.querySelector('ytm-rich-item-renderer').getBoundingClientRect();
-      return {paragraph:p.bottom,shelf:s.bottom,card:c.bottom,next:next.top,shelfWidth:s.width};
+      return {paragraph:p.bottom,shelf:s.bottom,card:c.bottom,next:next.top,rail:rail.bottom,shelfWidth:s.width};
     }''')
-    assert bounds['paragraph']<=min(bounds['shelf'],bounds['card'],bounds['next']),bounds
+    assert bounds['paragraph']<=min(bounds['shelf'],bounds['card'],bounds['next'],bounds['rail']),bounds
     assert bounds['shelfWidth']==240
     ctx.close()
     product=card(ids[0]).replace(f'Video sample number {ids[0]}','AULA neos 75 | HADES')

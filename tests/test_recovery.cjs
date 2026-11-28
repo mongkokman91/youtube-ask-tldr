@@ -67,11 +67,11 @@ function harness(responses) {
   const layout=harness([]);
   const labeled=[];
   const element=(name,parentElement)=>({parentElement,setAttribute:(key)=>labeled.push([name,key])});
-  const unrelated=element('feed',null), wrapper=element('rich-item',unrelated), shelf=element('shelf',wrapper);
+  const unrelated=element('feed',null), rail=element('outer-section',unrelated), wrapper=element('rich-item',rail), shelf=element('shelf',wrapper);
   const row=element('row',shelf), card=element('card',row), metadata=element('metadata',card);
-  card.closest=()=>shelf;shelf.closest=()=>wrapper;
+  card.closest=selector=>selector==='ytm-rich-section-renderer' ? rail : shelf;shelf.closest=()=>wrapper;
   layout.test.fitMobileShort(card,metadata);
-  assert.deepEqual(labeled.map(([name])=>name),['metadata','card','row','shelf','rich-item']);
+  assert.deepEqual(labeled.map(([name])=>name),['metadata','card','row','shelf','rich-item','outer-section']);
   const limited=harness([403]); const failed=limited.register('video000001');limited.test.firstWave=false;
   await limited.test.run(failed,'fixture-key',90);
   assert.match(limited.test.pause,/denied access/);

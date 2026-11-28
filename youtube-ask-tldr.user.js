@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.18
+// @version      0.2.19
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -545,7 +545,8 @@
     // Mark just the sizing ancestors on the mobile shelf path, not the reel
     // links, thumbnails, or whole feed. Rules activate only with a visible box.
     const shelf = card.closest(SHORT_SHELF);
-    const edge = shelf?.closest('ytm-rich-item-renderer,ytd-rich-item-renderer') || shelf || card;
+    const rail = card.closest('ytm-rich-section-renderer');
+    const edge = rail || shelf?.closest('ytm-rich-item-renderer,ytd-rich-item-renderer') || shelf || card;
     for (let el = parent; el && el !== document.body; el = el.parentElement) {
       el.setAttribute('data-yat-short-fit', '');
       if (el === edge) break;
@@ -659,7 +660,7 @@
     '.yat-paragraph{margin:0;white-space:normal;overflow-wrap:anywhere;color:inherit}',
     '.yat-button{font:600 12px/1.4 Roboto,Arial,sans-serif;color:#202124;background:#eef0f3;border:1px solid #a1a8b2;border-radius:9px;padding:2px 7px;cursor:pointer}',
     '.yat-note{display:block;margin-top:2px}',
-    '[data-yat-short-fit]:has(.yat-short:not([hidden])){height:auto!important;block-size:auto!important;max-height:none!important;max-block-size:none!important;min-block-size:min-content!important}',
+    'html [data-yat-short-fit]:has(.yat-short:not([hidden])){height:auto!important;block-size:auto!important;max-height:none!important;max-block-size:none!important;min-block-size:min-content!important}',
     '.yat-short{font-size:12px;position:static}.yat-short .yat-paragraph{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}',
     'html[dark] .yat-box,html[dark-theme] .yat-box{color:#f1f3f4}',
     'html[dark] .yat-box:has(.yat-paragraph:not([hidden])),html[dark-theme] .yat-box:has(.yat-paragraph:not([hidden])){background:#262930}',
