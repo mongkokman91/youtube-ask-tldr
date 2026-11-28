@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.6
+// @version      0.2.7
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -41,7 +41,8 @@
   const PREFIX = 'youtube-ask-tldr:';
   const KEY = PREFIX + 'gemini-key', AUTO = PREFIX + 'page-autofill';
   const seen = new Map(), listeners = new Map(), errors = new Map();
-  let busy = '', pause = '', retry = null, navigating = false, scanTimer, autoTimer, autoAt = 0, consecutiveTimeouts = 0;
+  const inFlight = new Set();
+  let pause = '', navigating = false, scanTimer, autoTimer;
 
   function videoId(href) {
     try {
@@ -121,11 +122,9 @@
       view.button.hidden = !setup;
       view.button.textContent = key ? 'Enable auto TL;DRs' : 'Set key for auto TL;DRs';
       const error = enabled && key && !summary ? errors.get(id) : '';
-      view.note.textContent = summary ? '' : busy === id ? 'Summarizing…' :
+      view.note.textContent = summary ? '' : inFlight.has(id) ? 'Summarizing…' :
         view.long ? 'TL;DR skipped: video is over 1 hour.' :
-        retry?.id === id && enabled ? retry.message :
-        (view === first && enabled && key && pause) ||
-        error || (enabled && key && !pause ? 'TL;DR queued' : '');
+        error || (view === first && enabled && key && pause) || '';
       view.note.hidden = !view.note.textContent;
       view.box.hidden = !summary && !setup && view.note.hidden;
     }
@@ -134,18 +133,7 @@
     const first = firstUncachedView();
     for (const id of listeners.keys()) status(id, first);
   }
-  function error(message, kind = 'video', delay = 0) { return { message, kind, delay }; }
-  function retryDelay(headers, body) {
-    const value = /^retry-after:\s*([^\r\n]+)/im.exec(headers || '')?.[1]?.trim() || '';
-    const headerDelay = /^\d+$/.test(value) ? Number(value) * 1000 : (Date.parse(value) || 0) - Date.now();
-    let detailDelay = 0;
-    try {
-      const details = JSON.parse(body)?.error?.details;
-      const seconds = details?.find(x => /RetryInfo$/.test(x?.['@type'] || ''))?.retryDelay;
-      if (/^\d+(?:\.\d+)?s$/.test(seconds || '')) detailDelay = parseFloat(seconds) * 1000;
-    } catch {}
-    return Math.max(15000, headerDelay || 0, detailDelay);
-  }
+  function error(message, kind = 'video') { return { message, kind }; }
   function request(id, key) {
     return new Promise((resolve, reject) => {
       const uri = 'https://www.youtube.com/watch?v=' + id;
@@ -171,21 +159,21 @@
           onload(res) {
             if (res.finalUrl && res.finalUrl !== API) return settle(reject, error('Unexpected Gemini response.', 'pause'));
             const code = res.status, body = res.responseText || '';
-            const fail = (message, kind, delay) => settle(reject, error(message, kind, delay));
+            const fail = (message, kind) => settle(reject, error(message, kind));
             if (code === 429) return fail('Gemini quota reached (429). Auto previews paused. Resume from the userscript menu after quota resets.', 'pause');
             if (code === 401 || /API_KEY_INVALID|API key not valid/i.test(body)) return fail('Gemini rejected the key. Check it in the userscript menu.', 'pause');
             if (code === 403) return fail('Gemini denied access (403). Check the key’s project and free-tier access in AI Studio.', 'pause');
             if (code === 402) return fail('Gemini requires billing (402). Auto previews paused. No billing changes were made.', 'pause');
             if (code === 404) return fail('Gemini model or endpoint is unavailable (404). Auto previews paused.', 'pause');
             if (code === 408 || code === 504) return fail('Gemini timed out on this video.', 'timeout');
-            if (code === 0 || code >= 500) return fail('Gemini is temporarily unavailable (' + code + ').', 'transient', retryDelay(res.responseHeaders, body));
+            if (code === 0 || code >= 500) return fail('Gemini temporarily unavailable (' + code + ') for this video.');
             if (code < 200 || code >= 300) return fail('Gemini could not summarize this video (' + code + ').');
             try {
               const summary = answer(JSON.parse(body));
               return summary ? settle(resolve, summary) : fail('No verified video preview available.');
             } catch { return fail('Gemini returned an unreadable response.'); }
           },
-          onerror: () => settle(reject, error('Could not reach Gemini.', 'transient', 15000)),
+          onerror: () => settle(reject, error('Could not reach Gemini for this video.')),
           ontimeout: () => settle(reject, error('Gemini timed out on this video.', 'timeout')),
           onabort: () => settle(reject, error('Preview request stopped.', 'pause'))
         });
@@ -196,75 +184,49 @@
       } catch { settle(reject, error('The userscript manager could not start the request.', 'pause')); }
     });
   }
-  async function run(id, isRetry = false) {
-    if (!canAuto() || !/^[\w-]{11}$/.test(id) || cache(id) || errors.has(id)) return;
-    const key = getKey(), page = location.href;
-    busy = id;
-    refresh();
+  async function run(id, key) {
+    inFlight.add(id);
+    status(id);
     try {
       const value = await request(id, key);
-      consecutiveTimeouts = 0;
       GM_setValue(PREFIX + id, { text: value, source: 'gemini' });
     } catch (err) {
-      const message = typeof err?.message === 'string' ? err.message : 'Could not save the preview.';
       if (key !== getKey()) return;
-      if (err?.kind === 'timeout') {
-        consecutiveTimeouts++;
-        if (consecutiveTimeouts >= 2) {
-          pause = 'Gemini timed out twice. Auto previews paused. Resume from the userscript menu.';
-        } else {
-          errors.set(id, 'TL;DR timed out. Trying the next video.');
-          if (errors.size > 200) errors.delete(errors.keys().next().value);
-        }
-      } else if (err?.kind === 'transient' && !isRetry && err.delay <= 120000 && page === location.href) {
-        retry = { id, page, at: Date.now() + err.delay, message: message + ' Retrying once shortly.' };
-      } else if (err?.kind === 'transient' || err?.kind === 'pause') {
-        pause = err.kind === 'transient' ? message + ' Auto previews paused. Resume from the userscript menu.' : message;
-      } else {
-        errors.set(id, message);
-        if (errors.size > 200) errors.delete(errors.keys().next().value);
-      }
+      const message = typeof err?.message === 'string' ? err.message : 'Could not save the preview.';
+      errors.set(id, message);
+      if (err?.kind === 'pause' && !pause) pause = message;
     } finally {
-      busy = '';
-      refresh();
-      scheduleAuto();
+      inFlight.delete(id);
+      // Other cards never wait for this one, even if Google times out.
+      status(id);
+      if (pause) refresh();
     }
   }
   function canAuto() {
-    return !busy && !navigating && !document.hidden && !pause && autoEnabled() && !!getKey();
+    return !navigating && !document.hidden && !pause && autoEnabled() && !!getKey();
   }
   function isLoaded(view) {
     return view.card.isConnected && !view.card.closest('[hidden],[aria-hidden="true"]') && view.card.getClientRects().length > 0;
   }
   function scheduleAuto() {
-    if (!canAuto()) return;
+    if (autoTimer || !canAuto()) return;
     const page = location.href;
-    if (retry && (retry.page !== page || cache(retry.id) ||
-      !Array.from(listeners.get(retry.id)?.views || []).some(view => isLoaded(view) && !view.long))) {
-      retry = null;
-      refresh();
-    }
-    const eligible = view => isLoaded(view) && !view.long && !cache(view.id) && !errors.has(view.id);
-    const next = retry ? Array.from(listeners.get(retry.id)?.views || []).find(eligible) :
-      Array.from(seen.values()).find(eligible);
-    if (!next) return;
-    const deadline = retry ? Math.max(Date.now() + 1, retry.at) : Date.now() + 900;
-    if (autoTimer && autoAt <= deadline) return;
-    clearTimeout(autoTimer);
-    autoAt = deadline;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
-      if (page !== location.href || !canAuto() || !eligible(next)) { scheduleAuto(); return; }
-      if (isLong(next.card)) {
-        next.long = true;
-        refresh();
-        scheduleAuto();
-        return;
+      if (!canAuto()) return;
+      if (page !== location.href) { scheduleAuto(); return; }
+      const key = getKey(), ids = new Set();
+      for (const view of seen.values()) {
+        if (!isLoaded(view) || view.long || inFlight.has(view.id) || cache(view.id) || errors.has(view.id)) continue;
+        if (isLong(view.card)) {
+          view.long = true;
+          status(view.id);
+          continue;
+        }
+        ids.add(view.id);
       }
-      const isRetry = retry?.id === next.id;
-      if (isRetry) retry = null;
-      void run(next.id, isRetry);
-    }, Math.max(0, deadline - Date.now()));
+      for (const id of ids) void run(id, key);
+    }, 250);
   }
   function enableWithConsent() {
     if (!getKey() && !setKey()) return;
@@ -274,8 +236,6 @@
     }
     GM_setValue(AUTO, true);
     pause = '';
-    consecutiveTimeouts = 0;
-    retry = null;
     refresh();
     scheduleAuto();
   }
@@ -347,8 +307,6 @@
   GM_registerMenuCommand('Set Gemini API key', () => {
     if (!setKey()) return;
     pause = '';
-    consecutiveTimeouts = 0;
-    retry = null;
     errors.clear();
     enableWithConsent();
   });
@@ -356,20 +314,17 @@
     if (!window.confirm('Remove this script’s saved Gemini key and turn off auto previews?')) return;
     GM_deleteValue(KEY);
     GM_setValue(AUTO, false);
-    retry = null;
     refresh();
   });
   GM_registerMenuCommand('Toggle auto TL;DRs', () => {
     if (!autoEnabled()) return enableWithConsent();
     GM_setValue(AUTO, false);
-    retry = null;
     refresh();
   });
   GM_registerMenuCommand('Resume auto TL;DRs', () => {
     if (!autoEnabled()) return enableWithConsent();
-    if (busy || retry) return;
     pause = '';
-    consecutiveTimeouts = 0;
+    errors.clear();
     refresh();
     scheduleAuto();
   });
@@ -396,7 +351,6 @@
     navigating = true;
     clearTimeout(autoTimer);
     autoTimer = undefined;
-    retry = null;
     for (const [card, view] of seen) dispose(card, view);
   });
   document.addEventListener('yt-navigate-finish', () => { navigating = false; scheduleScan(); });

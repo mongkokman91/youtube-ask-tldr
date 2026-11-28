@@ -66,42 +66,37 @@ with sync_playwright() as pw:
     page.wait_for_selector('.yat-paragraph:visible')
     assert page.evaluate('requests.length')==0
     ctx.close()
-    for url,html,codes,expected,notice in [
-       (mobile+'/?',style+card(ids[0])+card(ids[1]),[503,200,200],3,'A grounded'),
-       (mobile+'/?',style+card(ids[0])+card(ids[1]),[503,503],2,'temporarily unavailable'),
-       (mobile+'/?',style+card(ids[0])+card(ids[1]),[429],1,'quota reached'),
-       (mobile+'/?',style+card(ids[0])+card(ids[1]),[403],1,'denied access'),
-       (desktop+'/feed/subscriptions',style+oldcard(ids[0]),[200],1,'A grounded'),
-    ]:
-        ctx,page=new(url,html,auto,'window.codes='+json.dumps(codes)+';')
-        page.get_by_text(notice).first.wait_for()
-        page.wait_for_timeout(330)
-        assert page.evaluate('requests.length')==expected,(codes,page.evaluate('requests.length'))
-        assert all('Ignored' not in u for u in page.evaluate('requests.map(r=>r.data.input[0].uri)'))
+    ctx,page=new(desktop+'/feed/subscriptions',style+oldcard(ids[0]),auto)
+    page.get_by_text('A grounded').wait_for()
+    assert page.evaluate('requests.length')==1 and ids[0] in page.evaluate('requests[0].data.input[0].uri')
+    ctx.close()
+    for code,label in [(429,'quota reached'),(403,'denied access')]:
+        ctx,page=new(mobile+'/?',style+card(ids[0])+card(ids[1]),auto,f'window.codes=[{code},200];')
+        page.get_by_text(label).first.wait_for()
+        page.get_by_text('A grounded').wait_for()
+        page.evaluate('(html)=>document.body.insertAdjacentHTML("beforeend",html)',card(ids[2]))
+        page.wait_for_timeout(600)
+        assert page.evaluate('requests.length')==2,'global errors pause new batches only'
+        page.evaluate("menus['Resume auto TL;DRs']()")
+        page.wait_for_function('requests.length===4')
         ctx.close()
     ctx,page=new(mobile+'/?',style+card(ids[0]),key,'window.consent=false;')
     page.locator('.yat-button:visible').click()
     page.wait_for_timeout(200)
     assert page.evaluate('requests.length')==0
-    # A 22:53:55 card is not sent. The next hangs without any manager callback;
-    # the 26-second watchdog aborts it and the third card still gets a summary.
+    # No card waits for the 503 or a stuck request. All start before the
+    # timeout watchdog fires and the successful card renders independently.
     long_card=card(ids[0]).replace('</a>', '<yt-thumbnail-overlay-badge-view-model>22:53:55</yt-thumbnail-overlay-badge-view-model></a>')
-    ctx,page=new(mobile+'/?',style+long_card+card(ids[1])+card(ids[2]),auto,'window.codes=[-1,200];')
+    ctx,page=new(mobile+'/?',style+long_card+card(ids[1])+card(ids[2])+card(ids[3]),auto,'window.codes=[-1,503,200];')
     page.get_by_text('video is over 1 hour').wait_for()
-    page.get_by_text('TL;DR queued').first.wait_for()
     page.get_by_text('A grounded').wait_for()
-    assert page.evaluate('requests.map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in ids[1:3]]
+    assert page.evaluate('requests.map(r=>r.data.input[0].uri)')==[desktop+'/watch?v='+i for i in ids[1:4]]
+    page.get_by_text('timed out').wait_for()
     assert page.evaluate('aborts')==1
-    assert page.get_by_text('timed out. Trying the next').count()==1
-    assert page.locator('ytm-rich-item-renderer').count()==3
+    assert page.get_by_text('temporarily unavailable (503)').count()==1
+    assert page.get_by_text('TL;DR queued').count()==0
+    assert page.evaluate('requests.length')==3
     assert not page.evaluate('scrolled')
     ctx.close()
-    ctx,page=new(mobile+'/?',style+card(ids[0])+card(ids[1])+card(ids[2]),auto,'window.codes=[-1,504,200,200];')
-    page.get_by_text('timed out twice').wait_for()
-    assert page.evaluate('requests.length')==2
-    page.evaluate("menus['Resume auto TL;DRs']()")
-    page.wait_for_function('requests.length===4')
-    assert page.locator('.yat-paragraph:visible').count()==2
-    ctx.close()
     browser.close()
-print('PASS: desktop, mobile home/search renderers, automatic queue, no scroll/tab, cache, consent, long-video skip, hung-request watchdog, retry, and quota/access pauses')
+print('PASS: desktop, mobile home/search renderers, simultaneous automatic requests, no scroll/tab, cache, consent, long-video skip, hung-request watchdog, 503 isolation, and quota/access pauses')
