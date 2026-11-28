@@ -116,8 +116,8 @@ with sync_playwright() as pw:
     page.get_by_text('timed out').wait_for()
     assert page.evaluate('aborts')==1
     page.wait_for_function('requests.length===4')
-    page.get_by_text('temporarily unavailable (503)').wait_for()
-    assert page.get_by_text('temporarily unavailable (503)').count()==1
+    page.get_by_text('Preview will retry when onscreen.').wait_for()
+    assert page.get_by_text('Preview will retry when onscreen.').count()==1
     assert page.get_by_text('TL;DR queued').count()==0
     assert page.evaluate('requests.length')==4
     assert not page.evaluate('scrolled')
@@ -208,7 +208,7 @@ with sync_playwright() as pw:
     ctx.close()
     clipcard=card(ids[0]).replace('</a>','<yt-thumbnail-overlay-badge-view-model>34:58</yt-thumbnail-overlay-badge-view-model></a>')
     opening={"status":200,"result":{"grounded":True,"summary":"The narrator lays out the premise [00:48] from the opening [09:23]."}}
-    for failure in [503,-1,{"status":200,"result":{"grounded":False,"summary":""}}]:
+    for failure in [{"status":200,"result":{"grounded":False,"summary":""}}]:
         ctx,page=new(mobile+'/?',style+clipcard,auto,f'window.codes={json.dumps([failure,opening])};')
         page.get_by_text('Opening preview').wait_for()
         assert page.evaluate('requests.length')==2
@@ -223,8 +223,9 @@ with sync_playwright() as pw:
     assert page.evaluate('requests.length')==2
     page.mouse.move(175,320)
     page.mouse.wheel(0,920)
-    page.get_by_text('Opening preview').wait_for()
+    page.get_by_text('Audio recap').wait_for()
     assert page.evaluate('requests.length')==3
+    assert page.evaluate('requests.at(-1).data.input[0].processing')=={'type':'static','content_layers':['audio']}
     assert ids[0] in page.evaluate('requests[2].data.input[0].uri')
     ctx.close()
     # Manager abort and transport failure stay local to the failed card.

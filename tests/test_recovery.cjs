@@ -10,7 +10,7 @@ const fixture = full.slice(0,full.indexOf('  // Declare both background')) + `
     get pause() { return pause; }, set firstWave(x) { firstWave=x; } };
 })();`;
 function harness(responses) {
-  const reqs=[], timers=new Map(), data=new Map(), events={};
+  const reqs=[], payloads=[], timers=new Map(), data=new Map(), events={};
   let clock=100000, sequence=0;
   class FakeDate extends Date { static now() { return clock; } }
   const sandbox={Date:FakeDate, Math, URL, navigator:{language:'en'}, location:{href:'https://m.youtube.com/'},
@@ -19,7 +19,7 @@ function harness(responses) {
     GM_getValue:(key,fallback) => data.get(key) ?? (key.endsWith('page-autofill') ? true : key.endsWith('gemini-key') ? 'fixture-key' : fallback),
     GM_setValue:(k,v)=>data.set(k,v), GM_registerMenuCommand:()=>{},
     clearTimeout:id=>timers.delete(id), setTimeout:(fn,ms)=>{timers.set(++sequence,{fn,due:clock+ms});return sequence;},
-    GM_xmlhttpRequest(r) {reqs.push(JSON.parse(r.data).input[0].uri);const result=responses.shift() ?? 200;
+    GM_xmlhttpRequest(r) {payloads.push(JSON.parse(r.data));reqs.push(payloads.at(-1).input[0].uri);const result=responses.shift() ?? 200;
       if(result==='abort') r.onabort(); else if(result==='network') r.onerror(); else if(result!=='hang') r.onload({
         status:result,finalUrl:r.url,responseText:JSON.stringify({status:'completed',steps:[{type:'model_output',content:[{type:'text',text:'{"grounded":true,"summary":"A grounded preview."}'}]}]})
       }); return {abort(){}}; }};
@@ -28,7 +28,7 @@ function harness(responses) {
   const tick=async(ms)=>{const end=clock+ms;for(;;){const next=[...timers.entries()].filter(([,t])=>t.due<=end).sort((a,b)=>a[1].due-b[1].due)[0];if(!next)break;const [id,t]=next;timers.delete(id);clock=t.due;t.fn();await settle();}clock=end;};
   const register=(id)=>{const card={getBoundingClientRect:()=>({top:20,bottom:100}),querySelectorAll:()=>[]};
     const view={id,short:false,title:'Test video',card};sandbox.test.seen.set(card,view);sandbox.test.listeners.set(id,{views:new Set([view])});return view;};
-  return { ...sandbox, reqs, data, events, tick, register };
+  return { ...sandbox, reqs, payloads, data, events, tick, register };
 }
 (async()=>{
   for(const err of ['abort','network',502,503]){
@@ -42,6 +42,21 @@ function harness(responses) {
     assert.equal(h.reqs.length,3);
     assert.equal(h.data.get('youtube-ask-tldr:grounded-v1:'+a.id)?.text,'A grounded preview.');
   }
+  for (const [duration,mode] of [[1893,'audio'],[1675,'audio'],[480,'opening'],[2110,'opening']]) {
+    const h=harness([503,200]);h.test.firstWave=false;const a=h.register('sNlBmHttva0');
+    await h.test.run(a,'fixture-key',duration);await h.tick(12100);
+    assert.equal(h.payloads.length,2);
+    assert.equal(h.payloads[0].input[0].processing,'agentic');
+    const fallback=h.payloads[1].input[0].processing;
+    if(mode==='audio'){
+      assert.deepEqual(fallback,{type:'static',content_layers:['audio']});
+      assert.match(h.payloads[1].input[1].text,/full supplied audio/);
+    } else assert.equal(fallback.end_offset,'120s');
+    assert.equal(h.data.get('youtube-ask-tldr:grounded-v1:'+a.id)?.source,mode);
+  }
+  const stubborn=harness([503,503,200]);stubborn.test.firstWave=false;
+  await stubborn.test.run(stubborn.register('el6Bvdjkyj0'),'fixture-key',1675);
+  await stubborn.tick(75000);assert.equal(stubborn.payloads.length,2);
   const limited=harness([403]); const failed=limited.register('video000001');limited.test.firstWave=false;
   await limited.test.run(failed,'fixture-key',90);
   assert.match(limited.test.pause,/denied access/);
@@ -53,5 +68,5 @@ function harness(responses) {
   h.test.inFlight.clear();
   h.test.scheduleAuto();
   await h.tick(500); assert.equal(h.reqs.length,1, 'a real scroll while full remains eligible after the slot frees');
-  console.log('PASS: abort, network, 502, 503, true access pause, and scroll while all ten slots are occupied');
+  console.log('PASS: bounded abort, network, 502 and 503 recovery, long-video audio fallback, true access pause, and scroll while all ten slots are occupied');
 })().catch(e=>{console.error(e);process.exitCode=1;});
