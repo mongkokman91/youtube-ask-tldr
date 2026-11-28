@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.16
+// @version      0.2.17
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -531,6 +531,17 @@
     scheduleAuto();
   }
 
+  function fitMobileShort(card, parent) {
+    // Mark just the sizing ancestors on the mobile shelf path, not the reel
+    // links, thumbnails, or whole feed. Rules activate only with a visible box.
+    const shelf = card.closest(SHORT_SHELF);
+    const edge = shelf?.closest('ytm-rich-item-renderer,ytd-rich-item-renderer') || shelf || card;
+    for (let el = parent; el && el !== document.body; el = el.parentElement) {
+      el.setAttribute('data-yat-short-fit', '');
+      if (el === edge) break;
+    }
+  }
+
   function mount(card, id, parent, long, short, title) {
     const box = node('section', short ? 'yat-box yat-short' : 'yat-box');
     box.setAttribute('aria-label', 'Video preview');
@@ -552,6 +563,7 @@
     record.views.add(view);
     seen.set(card, view);
     parent.append(box);
+    if (short && location.hostname === 'm.youtube.com') fitMobileShort(card, parent);
     status(id);
   }
   function dispose(card, view) {
@@ -637,7 +649,8 @@
     '.yat-paragraph{margin:0;white-space:normal;overflow-wrap:anywhere;color:inherit}',
     '.yat-button{font:600 12px/1.4 Roboto,Arial,sans-serif;color:#202124;background:#eef0f3;border:1px solid #a1a8b2;border-radius:9px;padding:2px 7px;cursor:pointer}',
     '.yat-note{display:block;margin-top:2px}',
-    '.yat-short{font-size:12px}.yat-short .yat-paragraph{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}',
+    '[data-yat-short-fit]:has(.yat-short:not([hidden])){height:auto!important;block-size:auto!important;max-height:none!important;max-block-size:none!important;min-block-size:min-content!important}',
+    '.yat-short{font-size:12px;position:static}.yat-short .yat-paragraph{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}',
     'html[dark] .yat-box,html[dark-theme] .yat-box{color:#f1f3f4}',
     'html[dark] .yat-box:has(.yat-paragraph:not([hidden])),html[dark-theme] .yat-box:has(.yat-paragraph:not([hidden])){background:#262930}',
     'html[dark] .yat-button,html[dark-theme] .yat-button{color:#f1f3f4;background:#262930;border-color:#8b929d}'

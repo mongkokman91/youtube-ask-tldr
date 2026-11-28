@@ -169,6 +169,22 @@ with sync_playwright() as pw:
     page.wait_for_function('requests.length===3')
     assert page.evaluate('requests.at(-1).data.input[0].uri')==desktop+'/watch?v='+sb
     ctx.close()
+    # Reproduce the Android Home overlap: the label fits, but native fixed
+    # shelf/card heights crop the recap and let the next upload cover it.
+    clipped='<style>ytm-reel-shelf-renderer{height:300px;max-height:300px;overflow:hidden}ytm-shorts-lockup-view-model-v2{height:300px;max-height:300px;overflow:hidden}ytm-shorts-lockup-view-model-v2>a{display:block;height:274px}</style>'
+    fixture=style+shelf+clipped+f'<ytm-reel-shelf-renderer>{tall}{second}</ytm-reel-shelf-renderer>'+card(ids[0])
+    ctx,page=new(mobile+'/?',fixture,auto)
+    page.locator('.yat-short .yat-paragraph:visible').first.wait_for()
+    bounds=page.evaluate('''() => {
+      const p=document.querySelector('.yat-short .yat-paragraph').getBoundingClientRect();
+      const s=document.querySelector('ytm-reel-shelf-renderer').getBoundingClientRect();
+      const c=document.querySelector('ytm-shorts-lockup-view-model-v2').getBoundingClientRect();
+      const next=document.querySelector('ytm-rich-item-renderer').getBoundingClientRect();
+      return {paragraph:p.bottom,shelf:s.bottom,card:c.bottom,next:next.top,shelfWidth:s.width};
+    }''')
+    assert bounds['paragraph']<=min(bounds['shelf'],bounds['card'],bounds['next']),bounds
+    assert bounds['shelfWidth']==240
+    ctx.close()
     product=card(ids[0]).replace(f'Video sample number {ids[0]}','AULA neos 75 | HADES')
     mix=card(ids[1]).replace(f'/watch?v={ids[1]}',f'/watch?v={ids[1]}&list=RD{ids[1]}')
     conflict=oldcard(ids[2]).replace(f'/watch?v={ids[2]}">thumb',f'/watch?v={ids[3]}">thumb')

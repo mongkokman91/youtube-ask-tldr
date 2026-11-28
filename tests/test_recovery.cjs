@@ -6,7 +6,7 @@ const full = fs.readFileSync(process.argv[2] || path.join(__dirname,'../youtube-
 const fixture = full.slice(0,full.indexOf('  // Declare both background')) + `
   liveView = () => true; status = () => {}; refresh = () => {};
   isLoaded = () => true; nearViewport = () => true;
-  globalThis.test = { run, seen, inFlight, pending, listeners, scheduleAuto, scheduleRecovery,
+  globalThis.test = { run, seen, inFlight, pending, listeners, scheduleAuto, scheduleRecovery, fitMobileShort,
     get pause() { return pause; }, set firstWave(x) { firstWave=x; } };
 })();`;
 function harness(responses) {
@@ -57,6 +57,14 @@ function harness(responses) {
   const stubborn=harness([503,503,200]);stubborn.test.firstWave=false;
   await stubborn.test.run(stubborn.register('el6Bvdjkyj0'),'fixture-key',1675);
   await stubborn.tick(75000);assert.equal(stubborn.payloads.length,2);
+  const layout=harness([]);
+  const labeled=[];
+  const element=(name,parentElement)=>({parentElement,setAttribute:(key)=>labeled.push([name,key])});
+  const unrelated=element('feed',null), wrapper=element('rich-item',unrelated), shelf=element('shelf',wrapper);
+  const row=element('row',shelf), card=element('card',row), metadata=element('metadata',card);
+  card.closest=()=>shelf;shelf.closest=()=>wrapper;
+  layout.test.fitMobileShort(card,metadata);
+  assert.deepEqual(labeled.map(([name])=>name),['metadata','card','row','shelf','rich-item']);
   const limited=harness([403]); const failed=limited.register('video000001');limited.test.firstWave=false;
   await limited.test.run(failed,'fixture-key',90);
   assert.match(limited.test.pause,/denied access/);
