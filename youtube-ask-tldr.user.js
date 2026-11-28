@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.10
+// @version      0.2.11
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,6 +47,31 @@
   let batchPage = '', firstWave = true, scrollPermit = 0, gestureAt = 0, resumeWave = false;
   let scrollTop = window.scrollY;
   let pause = '', navigating = false, scanTimer, autoTimer;
+  let cooldownUntil = 0, cooldownTimer, limitedPage = '', recovery = false;
+  const rateLimited = new Set();
+
+  function clearCooldown() {
+    clearTimeout(cooldownTimer);
+    cooldownTimer = undefined;
+    cooldownUntil = 0;
+    limitedPage = '';
+    recovery = false;
+    rateLimited.clear();
+  }
+  function cooldown(delay, page) {
+    if (pause) return;
+    limitedPage = page;
+    cooldownUntil = Math.max(cooldownUntil, Date.now() + delay);
+    clearTimeout(cooldownTimer);
+    cooldownTimer = setTimeout(() => {
+      cooldownTimer = undefined;
+      cooldownUntil = 0;
+      if (!pause && !navigating && limitedPage === location.href && !document.hidden) recovery = true;
+      else rateLimited.clear();
+      refresh();
+      scheduleAuto();
+    }, cooldownUntil - Date.now());
+  }
 
   function videoLink(href) {
     try {
@@ -113,8 +138,13 @@
   }
   function autoEnabled() { return GM_getValue(AUTO, false) === true; }
   function firstUncachedView() {
-    for (const view of seen.values()) if (isLoaded(view) && !view.long && !cache(view.id) && !errors.has(view.id)) return view;
-    return null;
+    let fallback = null;
+    for (const view of seen.values()) {
+      if (!isLoaded(view) || !withinShortShelf(view) || !nearViewport(view) || view.long || cache(view.id) || inFlight.has(view.id)) continue;
+      if (!errors.has(view.id)) return view;
+      fallback ||= view;
+    }
+    return fallback;
   }
   function status(id, first = firstUncachedView()) {
     for (const view of listeners.get(id)?.views || []) {
@@ -131,7 +161,7 @@
       const error = enabled && key && !summary ? errors.get(id) : '';
       view.note.textContent = summary ? '' : inFlight.has(id) ? 'Summarizing…' :
         view.long ? 'TL;DR skipped: video is over 1 hour.' :
-        error || (view === first && enabled && key && pause) || '';
+        (view === first && enabled && key && (pause || (cooldownUntil && 'Gemini’s per-minute limit was reached. Retrying visible previews after a cooldown.'))) || error || '';
       view.note.hidden = !view.note.textContent;
       view.box.hidden = !summary && !setup && view.note.hidden;
     }
@@ -141,6 +171,27 @@
     for (const id of listeners.keys()) status(id, first);
   }
   function error(message, kind = 'video') { return { message, kind }; }
+  function quotaError(body, headers) {
+    let info;
+    try { info = JSON.parse(body)?.error; } catch {}
+    const details = Array.isArray(info?.details) ? info.details : [];
+    const violations = details.flatMap(d => Array.isArray(d?.violations) ? d.violations : []);
+    const description = [info?.message, ...violations.flatMap(v => [v?.quotaId,v?.quotaMetric,v?.description])].join(' ');
+    if (/per.?day|daily|\bRPD\b/i.test(description)) {
+      return error('Gemini daily quota reached (429). Saved previews still work. Resume after the daily reset.', 'pause');
+    }
+    if (!/per.?minute|\bRPM\b|\bTPM\b/i.test(description)) {
+      return error('Gemini quota reached (429). The API did not identify a per-minute limit; check AI Studio before resuming.', 'pause');
+    }
+    const retryInfo = details.find(d => typeof d?.retryDelay === 'string')?.retryDelay;
+    const retrySeconds = Number(/^([\d.]+)s$/.exec(retryInfo || '')?.[1]);
+    const retryHeader = /^retry-after:[ \t]*(.+)$/im.exec(headers || '')?.[1]?.trim();
+    const headerDelay = !retryHeader ? 0 : /^\d+$/.test(retryHeader) ? Number(retryHeader) * 1000 : Date.parse(retryHeader) - Date.now();
+    const ms = Math.max(61000, (retrySeconds || 0) * 1000 + 1000, (headerDelay || 0) + 1000);
+    return ms <= 10 * 60 * 1000
+      ? {kind:'rate', delay:ms}
+      : error('Gemini asked for a longer cooldown (429). Auto previews paused.', 'pause');
+  }
   function request(id, key, seconds, short) {
     return new Promise((resolve, reject) => {
       const uri = 'https://www.youtube.com/watch?v=' + id;
@@ -170,7 +221,7 @@
             if (res.finalUrl && res.finalUrl !== API) return settle(reject, error('Unexpected Gemini response.', 'pause'));
             const code = res.status, body = res.responseText || '';
             const fail = (message, kind) => settle(reject, error(message, kind));
-            if (code === 429) return fail('Gemini quota reached (429). Auto previews paused. Resume from the userscript menu after quota resets.', 'pause');
+            if (code === 429) return settle(reject, quotaError(body, res.responseHeaders));
             if (code === 401 || /API_KEY_INVALID|API key not valid/i.test(body)) return fail('Gemini rejected the key. Check it in the userscript menu.', 'pause');
             if (code === 403) return fail('Gemini denied access (403). Check the key’s project and free-tier access in AI Studio.', 'pause');
             if (code === 402) return fail('Gemini requires billing (402). Auto previews paused. No billing changes were made.', 'pause');
@@ -194,7 +245,8 @@
       } catch { settle(reject, error('The userscript manager could not start the request.', 'pause')); }
     });
   }
-  async function run(id, key, seconds, short) {
+  async function run(id, key, seconds, short, retry = false) {
+    const page = location.href;
     inFlight.add(id);
     status(id);
     try {
@@ -202,18 +254,31 @@
       GM_setValue(PREFIX + id, { text: value, source: 'gemini' });
     } catch (err) {
       if (key !== getKey()) return;
-      const message = typeof err?.message === 'string' ? err.message : 'Could not save the preview.';
-      errors.set(id, message);
-      if (err?.kind === 'pause' && !pause) pause = message;
+      if (err?.kind === 'rate') {
+        if (retry) {
+          pause ||= 'Gemini’s per-minute limit is still busy (429). Resume from the userscript menu later.';
+          clearCooldown();
+        } else if (!pause) {
+          if (!limitedPage || limitedPage === page) rateLimited.add(id);
+          cooldown(err.delay, page);
+        }
+      } else {
+        const message = typeof err?.message === 'string' ? err.message : 'Could not save the preview.';
+        if (err?.kind === 'pause') {
+          pause ||= message;
+          clearCooldown();
+        } else errors.set(id, message);
+      }
     } finally {
       inFlight.delete(id);
       // Other cards never wait for this one, even if Google times out.
       status(id);
-      if (pause) refresh();
+      if (pause || cooldownUntil) refresh();
+      if (recovery) scheduleAuto();
     }
   }
   function canAuto() {
-    return !navigating && !document.hidden && !pause && autoEnabled() && !!getKey();
+    return !navigating && !document.hidden && !pause && !cooldownUntil && autoEnabled() && !!getKey();
   }
   function isLoaded(view) {
     return view.card.isConnected && !view.card.closest('[hidden],[aria-hidden="true"]') && view.card.getClientRects().length > 0;
@@ -236,20 +301,24 @@
   function scheduleAuto() {
     if (autoTimer || !canAuto()) return;
     const page = location.href;
-    if (batchPage === page && !firstWave && !resumeWave && Date.now() > scrollPermit) return;
+    if (batchPage === page && !firstWave && !resumeWave && !recovery && Date.now() > scrollPermit) return;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
       if (!canAuto()) return;
       if (page !== location.href) { scheduleAuto(); return; }
       if (batchPage !== page) { batchPage = page; firstWave = true; scrollPermit = 0; }
-      const initial = firstWave;
-      if (!initial && !resumeWave && Date.now() > scrollPermit) return;
+      if (recovery && limitedPage !== page) clearCooldown();
+      const recovering = recovery;
+      if (recovering && inFlight.size) return;
+      const initial = firstWave && !recovering;
+      if (!initial && !resumeWave && !recovering && Date.now() > scrollPermit) return;
       if (inFlight.size >= MAX_VIDEOS) return;
       const key = getKey(), ids = new Map();
       let hasLoaded = false;
       for (const view of seen.values()) {
         if (!isLoaded(view)) continue;
         hasLoaded = true;
+        if (recovering && !rateLimited.has(view.id)) continue;
         if (!withinShortShelf(view) || (!initial && !nearViewport(view)) || view.long || inFlight.has(view.id) || cache(view.id) || errors.has(view.id)) continue;
         if (isLong(view.card)) {
           view.long = true;
@@ -257,14 +326,15 @@
           continue;
         }
         if (!ids.has(view.id)) ids.set(view.id, {seconds:videoSeconds(view.card), short:view.short});
-        if (ids.size + inFlight.size >= MAX_VIDEOS) break;
+        if (ids.size + inFlight.size >= (recovering ? 3 : MAX_VIDEOS)) break;
       }
+      if (recovering) { recovery = false; rateLimited.clear(); }
       if (hasLoaded) firstWave = false;
       if (ids.size) {
         scrollPermit = 0;
         gestureAt = 0;
         resumeWave = false;
-        for (const [id, media] of ids) void run(id, key, media.seconds, media.short);
+        for (const [id, media] of ids) void run(id, key, media.seconds, media.short, recovering);
       }
     }, 250);
   }
@@ -304,6 +374,7 @@
     }
     GM_setValue(AUTO, true);
     pause = '';
+    clearCooldown();
     resumeWave = true;
     refresh();
     scheduleAuto();
@@ -382,11 +453,13 @@
   GM_registerMenuCommand('Set Gemini API key', () => {
     if (!setKey()) return;
     pause = '';
+    clearCooldown();
     errors.clear();
     enableWithConsent();
   });
   GM_registerMenuCommand('Forget Gemini API key', () => {
     if (!window.confirm('Remove this script’s saved Gemini key and turn off auto previews?')) return;
+    clearCooldown();
     GM_deleteValue(KEY);
     GM_setValue(AUTO, false);
     refresh();
@@ -399,6 +472,7 @@
   GM_registerMenuCommand('Resume auto TL;DRs', () => {
     if (!autoEnabled()) return enableWithConsent();
     pause = '';
+    clearCooldown();
     errors.clear();
     resumeWave = true;
     refresh();
@@ -426,6 +500,8 @@
   }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content']});
   document.addEventListener('yt-navigate-start', () => {
     navigating = true;
+    recovery = false;
+    rateLimited.clear();
     batchPage = '';
     firstWave = true;
     scrollPermit = 0;

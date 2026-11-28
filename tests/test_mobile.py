@@ -21,13 +21,14 @@ window.GM_addValueChangeListener=()=>1; window.GM_removeValueChangeListener=()=>
 window.GM_registerMenuCommand=(n,f)=>menus[n]=f;
 window.confirm=()=>window.consent ?? true; window.prompt=()=>'fixture-key';
 const realTimeout=window.setTimeout.bind(window);
-window.setTimeout=(fn,ms,...args)=>realTimeout(fn, ms>=14000 && ms<=120000 ? 50 : ms===900 ? 35 : ms,...args);
+window.setTimeout=(fn,ms,...args)=>realTimeout(fn, ms===61000 ? 450 : ms>=14000 && ms<=120000 ? 50 : ms===900 ? 35 : ms,...args);
 window.GM_xmlhttpRequest=r=>{
   const data=JSON.parse(r.data);
   requests.push({data,url:r.url,key:r.headers['x-goog-api-key']});
-  const code=window.codes?.shift() || 200;
+  const entry=window.codes?.shift() || 200;
+  const code=typeof entry==='number' ? entry : entry.status;
   const response=code===200 ? {status:'completed',steps:[{type:'thought',content:[{type:'text',text:'discard'}]},{type:'model_output',content:[{type:'text',text:'A grounded video preview below the card.'}]}]} :
-       {error:{message:code===403?'account blocked':'failure'}};
+       {error:entry.error || {message:code===403?'account blocked':'failure'}};
   if (code===-1) return {abort(){window.aborts=(window.aborts||0)+1;}};
   realTimeout(()=>r.onload({status:code,finalUrl:r.url,responseText:JSON.stringify(response),responseHeaders:''}),5);
   return {abort(){}};
@@ -79,6 +80,24 @@ with sync_playwright() as pw:
         assert page.evaluate('requests.length')==2,'global errors pause new batches only'
         page.evaluate("menus['Resume auto TL;DRs']()")
         page.wait_for_function('requests.length===4')
+        ctx.close()
+    minute={"status":429,"error":{"details":[{"violations":[{"quotaId":"GenerateContentInputTokensPerModelPerMinute-FreeTier"}]},{"retryDelay":"20s"}]}}
+    daily={"status":429,"error":{"details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"},{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},{"retryDelay":"20s"}]}}
+    for sequence,total,expected in [([minute,200,200],3,2),([minute,200,minute],3,1),([daily,200],2,1)]:
+        opts=f'window.codes={json.dumps(sequence)};'
+        ctx,page=new(mobile+'/?',style+card(ids[0])+card(ids[1]),auto,opts)
+        if total==3:
+            page.get_by_text('per-minute limit was reached').wait_for()
+        else:
+            page.get_by_text('daily quota reached').wait_for()
+        page.wait_for_function(f'requests.length==={total}')
+        page.wait_for_timeout(350)
+        assert page.evaluate('requests.length')==total
+        assert page.locator('.yat-paragraph:visible').count()==expected
+        if total==3:
+            assert ids[0] in page.evaluate('requests.at(-1).data.input[0].uri')
+        if sequence[-1]==minute:
+            page.get_by_text('still busy').wait_for()
         ctx.close()
     ctx,page=new(mobile+'/?',style+card(ids[0]),key,'window.consent=false;')
     page.locator('.yat-button:visible').click()
