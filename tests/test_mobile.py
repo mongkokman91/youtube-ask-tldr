@@ -21,7 +21,9 @@ window.GM_addValueChangeListener=()=>1; window.GM_removeValueChangeListener=()=>
 window.GM_registerMenuCommand=(n,f)=>menus[n]=f;
 window.confirm=()=>window.consent ?? true; window.prompt=()=>'fixture-key';
 const realTimeout=window.setTimeout.bind(window);
-window.setTimeout=(fn,ms,...args)=>realTimeout(fn, ms>=8000 && ms<12000 ? 350 : ms===61000 ? 450 : ms>=14000 && ms<=120000 && !window.keepWatchdog ? 50 : ms===900 ? 35 : ms,...args);
+const epoch=Date.now.bind(Date); let offset=0;
+Date.now=()=>epoch()+offset;
+window.setTimeout=(fn,ms,...args)=>fn.name==='budgetWake' ? realTimeout(()=>{offset+=ms;fn(...args)},450) : realTimeout(fn, ms>=8000 && ms<12000 ? 350 : ms===61000 ? 450 : ms>=14000 && ms<=120000 && !window.keepWatchdog ? 50 : ms===900 ? 35 : ms,...args);
 window.GM_xmlhttpRequest=r=>{
   const data=JSON.parse(r.data);
   requests.push({data,url:r.url,key:r.headers['x-goog-api-key']});
@@ -202,5 +204,15 @@ with sync_playwright() as pw:
     assert page.evaluate("(key)=>JSON.parse(localStorage.getItem(key)).text",PREFIX+"grounded-v1:"+ids[0])=="Only belongs to the original video."
     assert page.evaluate('requests.length')==1
     ctx.close()
+    clipcard=card(ids[0]).replace('</a>','<yt-thumbnail-overlay-badge-view-model>34:58</yt-thumbnail-overlay-badge-view-model></a>')
+    opening={"status":200,"result":{"grounded":True,"summary":"The narrator lays out the premise [00:48] from the opening [09:23]."}}
+    for failure in [503,-1,{"status":200,"result":{"grounded":False,"summary":""}}]:
+        ctx,page=new(mobile+'/?',style+clipcard,auto,f'window.codes={json.dumps([failure,opening])};')
+        page.get_by_text('Opening preview').wait_for()
+        assert page.evaluate('requests.length')==2
+        assert page.evaluate('requests[0].data.input[0].processing')=='agentic'
+        assert page.evaluate('requests[1].data.input[0].processing')=={'type':'static','start_offset':'0s','end_offset':'120s','fps':0.5}
+        assert page.get_by_text('[00:48]').count()==1 and page.get_by_text('[09:23]').count()==0
+        ctx.close()
     browser.close()
-print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, bounded 503 retries, quota/access pauses, Mix/playlist exclusion, stale or conflicting IDs, and recap grounding checks')
+print('PASS: desktop, mobile home/search renderers, simultaneous requests, ten-video cap, trusted touch unlock, no auto-scroll/tab, cache, consent, long-video skip, hung-request watchdog, bounded 503 retries, quota/access pauses, Mix/playlist exclusion, stale or conflicting IDs, recap grounding checks, free-tier pacing, and explicitly labeled opening fallback')
