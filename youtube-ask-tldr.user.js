@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.19
+// @version      0.2.19.4
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
-// @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
+// @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @description  Show a short Gemini video preview directly under YouTube feed cards.
 // @match        https://www.youtube.com/*
@@ -18,6 +18,8 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @connect      generativelanguage.googleapis.com
+// @grant        GM_setClipboard
+// @grant        GM_notification
 // ==/UserScript==
 
 (() => {
@@ -690,4 +692,75 @@
   document.addEventListener('visibilitychange', () => { scheduleAuto(); scheduleRecovery(); });
   window.addEventListener('focus', scheduleScan);
   scheduleScan();
+})();
+
+
+(() => {
+    'use strict';
+    function status(message) {
+        GM_notification({ text: message, timeout: 2400 });
+    }
+
+    GM_registerMenuCommand('Copy video links (no Shorts or playlists)', () => {
+        const urls = new Set();
+        for (const link of document.links) {
+            const url = new URL(link.href);
+            const id = url.searchParams.get('v');
+            if (/(^|\.)youtube\.com$/.test(url.hostname) && url.pathname === '/watch' && /^[\w-]{11}$/.test(id || '')) {
+                urls.add('https://www.youtube.com/watch?v=' + id);
+            }
+        }
+        if (!urls.size) return status('No video links found on this page.');
+        GM_setClipboard([...urls].join('\n'));
+        status('Copied ' + urls.size + ' video link(s).');
+    });
+
+    const panels = '[target-id*="transcript"], [panel-identifier*="transcript"], ytd-transcript-renderer, yt-transcript-view-model';
+    const rows = 'ytd-transcript-segment-renderer, transcript-segment-view-model, yt-transcript-segment-view-model';
+    function readTranscript() {
+        const lines = new Set();
+        for (const panel of document.querySelectorAll(panels)) {
+            for (const row of panel.querySelectorAll(rows)) {
+                const stamp = row.querySelector('.ytwTranscriptSegmentViewModelTimestamp')?.textContent.trim();
+                const caption = row.querySelector('.ytAttributedStringHost')?.textContent.trim();
+                const text = stamp && caption ? stamp + ' ' + caption : row.innerText?.trim();
+                if (text && /^\d{1,2}(?::\d{2}){1,2}\s/.test(text)) lines.add(text);
+            }
+        }
+        if (lines.size) return [...lines].join('\n');
+        for (const panel of document.querySelectorAll(panels)) {
+            const text = panel.innerText || '';
+            const firstTimestamp = text.search(/(?:^|\n)\s*\d{1,2}(?::\d{2}){1,2}\s/);
+            if (firstTimestamp >= 0) return text.slice(firstTimestamp).trim();
+        }
+        return '';
+    }
+    let copying = false;
+    GM_registerMenuCommand('Copy video transcript with timestamps', async () => {
+        if (location.hostname !== 'www.youtube.com' || location.pathname !== '/watch') {
+            return status('Open a desktop YouTube video first.');
+        }
+        if (copying) return;
+        copying = true;
+        try {
+            const video = location.href;
+            let text = readTranscript();
+            if (!text) {
+                const show = [...document.querySelectorAll('button,[role="button"]')].find(button =>
+                    [button.getAttribute('aria-label'), button.textContent].some(label => /^show transcript$/i.test(label?.trim() || '')));
+                if (!show) return status('Show transcript is unavailable on this video.');
+                show.click();
+            }
+            for (let attempt = 0; !text && attempt < 30; attempt++) {
+                await new Promise(resolve => setTimeout(resolve, 300));
+                if (location.href !== video) return;
+                text = readTranscript();
+            }
+            if (!text) return status('YouTube did not provide a transcript.');
+            GM_setClipboard(text);
+            status('Copied transcript with timestamps.');
+        } finally {
+            copying = false;
+        }
+    });
 })();
