@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.0
+// @version      0.3.1
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
-// @description  Summarize up to 20 top public YouTube comments under each feed card in 50 words or fewer.
+// @description  Practical takeaways from up to 20 top public YouTube comments.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
 // @noframes
