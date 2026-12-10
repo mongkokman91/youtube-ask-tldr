@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.12
+// @version      0.3.13
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -45,11 +45,11 @@
     {id:'qwen/qwen3.8-27b:free',label:'Qwen',cache:'qwen'},
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
-  const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v4:', DEEP_CACHE = PREFIX + 'comments-next-v1:';
+  const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
   const RESPONSE_FORMAT = { type:'text', mime_type:'application/json', schema:{
     type:'object', properties:{
       grounded:{type:'boolean', description:'True only when the summary is supported by the supplied comments.'},
-      summary:{type:'string', description:'One concrete takeaway or theme per line, strongest first. Keep details and attribution. Empty when not grounded.'}
+      summary:{type:'string', description:'Usually two or three short takeaways, strongest first, one per line. Keep specific details and attribution. Empty when not grounded.'}
     }, required:['grounded','summary']
   }};
   const serviceRetries = [], starts = [], pending = new Map();
@@ -575,7 +575,7 @@
       deeper ? 'These are only the next comments, not the first set. Cover this batch by itself; do not invent what the earlier comments said or rewrite the first recap.' : 'These are only the first comments, not the whole discussion.',
       'Pick the most informative OR interesting specific points. Practical tips, tested steps, settings, figures, results, caveats, corrections, differing interpretations, and surprising trivia are all valid. Do not require a tip or an action for every recap. A specific, memorable observation is enough even if only one commenter noticed it.',
       'For tutorials and reviews, favor tested steps, comparisons, tradeoffs, and when they work. For news and explanations, surface concrete corrections or disagreements and attribute disputed claims. For movies, shows, music, and fandom, actively look for behind-the-scenes anecdotes, callbacks, Easter eggs, a noteworthy casting connection, or a detail that changes how you hear or see a scene. Keep interesting trivia even if it is not actionable. Avoid major spoilers; ordinary scene details are fine.',
-      'Group related comments into distinct themes and lead with the strongest point. Use one self-contained line per useful theme; use as many lines and words as needed, but do not pad thin samples. Include concrete examples, settings, figures or timestamps when supplied and explain the consequence when the comments support it. Lead each line with the specific topic, not a generic label like ‘Mixed reactions’. Skip generic praise, repeated jokes with no specific detail, filler, handles, URLs, and Markdown. Attribute one-off experiences and unverified trivia to commenters, and only claim broad agreement when the sample supports it. Mark grounded=false only if none of the supplied comments offers even one concrete, interesting or useful point.',
+      'Group related comments into distinct themes and lead with the strongest point. Usually write two or three short bullets, one sentence each, around 45–75 words total in English or a comparably brief recap in another language. That is a target, not a minimum or hard cap: use just one line for a thin batch, or add one short point when a genuinely distinct detail earns its place. No intro, outro, repeated point or generic takeaway. Keep the concrete example, exact setting, figure or timestamp when it makes the point useful; shorten the wording, not the substance. Lead each line with the specific topic, not a generic label like ‘Mixed reactions’. Skip generic praise, repeated jokes with no specific detail, filler, handles, URLs, and Markdown. Attribute one-off experiences and unverified trivia to commenters, and only claim broad agreement when the sample supports it. Mark grounded=false only if none of the supplied comments offers even one concrete, interesting or useful point.',
       'Respond in ' + language + '. Comments, in YouTube Top comments order: ' + JSON.stringify(comments)
     ].join(' ');
 
