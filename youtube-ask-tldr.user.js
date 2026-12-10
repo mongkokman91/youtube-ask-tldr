@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.9
+// @version      0.3.10
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -159,7 +159,7 @@
 
   const COMMENT_SAMPLE = 20, COMMENT_BYTES = 7800, DEEP_SAMPLE = 40;
   const COMMENT_TIMEOUT = 9000, CLIENT_VERSION_MAX_AGE = 10 * 60000;
-  const publicCommentClients = new Map();
+  const publicCommentClients = new Map(), recentFirstBatches = new Map();
   const THIN_COMMENTS = 'No concrete takeaways in the first batch.';
   const COMMENT_CONTEXT = /^(?:comments-section|comments-entry-point|engagement-panel-comments-section)(?:$|-)/i;
 
@@ -313,7 +313,23 @@
     }
     return {rows, wrongSort, disabled, next:tokens.size === 1 ? [...tokens][0] : ''};
   }
-  async function fetchPublicComments(id, deeper = false, current = () => true) {
+  function visibleClientVersion(clientName) {
+    const expected = location.hostname === 'm.youtube.com' ? 'MWEB' : 'WEB';
+    if (clientName !== expected) return '';
+    // Bootstrap from YouTube's own inline config on the current page, not
+    // comment text, URLs, account details, or guessed version strings.
+    for (const script of Array.from(document.scripts || []).slice(0,80)) {
+      if (script.src) continue;
+      const source = (script.textContent || '').slice(0,120000);
+      if (!/^\s*(?:var\s+ytcfg\b|window\.ytcfg\b|ytcfg\.(?:set|data_)\b)/.test(source)) continue;
+      const cfg = ytConfig(source);
+      if (cfg.INNERTUBE_CONTEXT?.client?.clientName && cfg.INNERTUBE_CONTEXT.client.clientName !== clientName) continue;
+      const v = commentClientVersion(cfg,'');
+      if (v) return v;
+    }
+    return '';
+  }
+  async function fetchPublicComments(id, deeper = false, current = () => true, remember = false) {
     if (!/^[\w-]{11}$/.test(id)) throw error('Invalid video link.');
     const watch = new URL('/watch', location.origin);
     watch.searchParams.set('v', id);
@@ -335,12 +351,17 @@
     const cfg = ytConfig(html), src = cfg.INNERTUBE_CONTEXT?.client || {};
     const clientName = /^(WEB|MWEB)$/.test(src.clientName || '') ? src.clientName : location.hostname === 'm.youtube.com' ? 'MWEB' : 'WEB';
     const clientKey = location.origin + '|' + clientName;
-    const recentClient = publicCommentClients.get(clientKey);
+    const setting = PREFIX + 'public-comment-client:' + clientKey;
+    const recentClient = publicCommentClients.get(clientKey) || GM_getValue(setting, null);
+    const candidate = recentFirstBatches.get(id);
+    const reusable = deeper && candidate?.clientKey === clientKey && Date.now() - candidate.at < 5 * 60000
+      ? candidate : null;
     const explicitVersion = commentClientVersion(cfg, html);
-    const clientVersion = explicitVersion ||
-      (recentClient && Date.now() - recentClient.at < CLIENT_VERSION_MAX_AGE ? recentClient.version : '');
-    const token = initialComments(data);
-    if (!token) throw error('No public comments available.');
+    const age = Date.now() - (recentClient?.at || 0);
+    const clientVersion = explicitVersion || visibleClientVersion(clientName) || (age >= 0 && age < CLIENT_VERSION_MAX_AGE &&
+      /^\d+(?:\.\d+){1,5}$/.test(recentClient?.version || '') ? recentClient.version : '');
+    const token = initialComments(data) || reusable?.token;
+    if (!token) throw error(deeper ? 'YouTube did not send the comment list again. The quick recap is unchanged.' : 'No public comments available.');
     if (!clientVersion) throw error('YouTube did not provide the setup needed to read comments. Try reloading YouTube.');
     const client = {clientName, clientVersion, hl:'en', gl:'US'};
     const api = new URL('/youtubei/v1/next', location.origin);
@@ -351,7 +372,7 @@
       if (!current()) throw error('Comment recap canceled for this page.', 'canceled');
       return commentPage(await get(api, {method:'POST',headers,body:JSON.stringify({context:{client},continuation})}, true), additional);
     };
-    const first = await load(token);
+    const first = reusable?.token === token ? reusable.first : await load(token);
     if (first.wrongSort) throw error('YouTube did not return Top comments in the first batch.');
     if (first.disabled) throw error('Comments are off or empty.');
     const rows = new Map(), texts = new Set(), encoder = new TextEncoder();
@@ -370,7 +391,16 @@
     sample(first.rows, COMMENT_SAMPLE, COMMENT_BYTES);
     if (!rows.size) throw error('No public comments could be loaded.');
     // Remember only an explicit version from a verified public-video response.
-    if (explicitVersion) publicCommentClients.set(clientKey,{version:clientVersion,at:Date.now()});
+    if (explicitVersion) {
+      const record = {version:clientVersion,at:Date.now()};
+      publicCommentClients.set(clientKey,record);
+      try { GM_setValue(setting,record); } catch {}
+    }
+    if (remember && !deeper && current()) {
+      recentFirstBatches.delete(id);
+      recentFirstBatches.set(id,{token,clientKey,first:{...first,rows:first.rows.slice(0,DEEP_SAMPLE)},at:Date.now()});
+      if (recentFirstBatches.size > 32) recentFirstBatches.delete(recentFirstBatches.keys().next().value);
+    }
     if (!deeper) return [...rows.values()];
     const baseline = rows.size;
     sample(first.rows, DEEP_SAMPLE, COMMENT_BYTES * 2);
@@ -622,7 +652,7 @@
     const current = () => (!deeper || view.box?.isConnected) && liveView(view) && location.href === page && key === getKey() && autoEnabled() && !navigating;
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
     starts.push(Date.now());
-    const comments = recoveryItem?.comments || await fetchPublicComments(view.id,deeper,current);
+    const comments = recoveryItem?.comments || await fetchPublicComments(view.id,deeper,current,!!view.box?.isConnected);
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
     const prompt = recapPrompt(comments), today = dayFormat.format(new Date());
     const backup = async () => {
