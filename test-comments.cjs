@@ -60,6 +60,15 @@ const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeo
     if(url.pathname==='/watch')return {ok:true,text:async()=>htmlOverride??watch(url.searchParams.get('v'))};
     assert.equal(url.pathname,'/youtubei/v1/next');
     assert.deepEqual(Object.keys(body.context.client).sort(),['clientName','clientVersion','gl','hl']);
+    if (body.videoId) {
+      assert.equal(body.videoId,old);
+      assert.equal(body.continuation,undefined);
+      assert.equal(body.context.client.clientName,'MWEB');
+      const setup={currentVideoEndpoint:{watchEndpoint:{videoId:pageCase==='mobile-wrong-video'?modern:old}},
+        engagementPanels:[{engagementPanelSectionListRenderer:{targetId:'engagement-panel-comments-section',
+          content:{sectionListRenderer:{contents:pageCase==='mobile-no-list'?[]:[cont(old+'-initial')]}}}}]};
+      return {ok:true,json:async()=>setup};
+    }
     const match=/^([\w-]{11})-(initial|more)$/.exec(body.continuation);
     assert.ok(match,'must never follow a reply, unrelated token, or third page: '+body.continuation);
     const [,id,kind]=match;
@@ -190,6 +199,20 @@ const f=box.testAPI;
   assert.equal(sent.length,1,'even with a retained batch, the video must still match');
   htmlOverride=null;
   f.recentFirstBatches.clear();
+  htmlOverride=watch(old).replaceAll(old+'-initial','');
+  sent=[];
+  assert.equal((await f.fetchPublicComments(old)).length,20,'mobile watch-next bootstrap returns the first comment batch');
+  assert.deepEqual(sent.slice(1).map(x=>[x.body.videoId,x.body.continuation]),[[old,undefined],[undefined,old+'-initial']]);
+  for(const [scenario,message] of [['mobile-wrong-video',/did not verify/],['mobile-no-list',/did not return a public comment list/]]){
+    pageCase=scenario; sent=[];
+    await assert.rejects(f.fetchPublicComments(old),e=>message.test(e.message));
+    assert.equal(sent.length,2,'never request comments without a verified comment token');
+  }
+  pageCase='normal'; sent=[];
+  htmlOverride=htmlOverride.replace('MWEB','WEB');
+  await assert.rejects(f.fetchPublicComments(old),e=>/did not return a public comment list/.test(e.message));
+  assert.equal(sent.length,1,'bootstrap is mobile-client-only');
+  htmlOverride=null;
   const chosen={href:'https://m.youtube.com/watch?v='+old,closest:()=>null,getAttribute:()=>''};
   const card={closest:()=>null,matches:()=>false,querySelector:()=>null,querySelectorAll:()=>[chosen]};
   // Consent for the old payload never authorizes the new comment payload.

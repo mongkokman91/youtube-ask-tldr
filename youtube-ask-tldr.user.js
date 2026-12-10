@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.14
+// @version      0.3.15
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -46,7 +46,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.14';
+  const SCRIPT_VERSION = '0.3.15';
   const DETAIL = PREFIX + 'detail-level-v1';
   const LEVELS = {
     short: {label:'Short',guide:'Usually one or two tight bullets, around 25–45 words total in English. Keep the single best fact or practical tip and its essential caveat.'},
@@ -400,8 +400,9 @@
     const age = Date.now() - (recentClient?.at || 0);
     let clientVersion = explicitVersion || visibleClientVersion(clientName) || (age >= 0 && age < CLIENT_VERSION_MAX_AGE &&
       /^\d+(?:\.\d+){1,5}$/.test(recentClient?.version || '') ? recentClient.version : '');
-    const token = initialComments(data) || reusable?.token;
-    if (!token) throw error(deeper ? 'YouTube did not send the comment list again. The quick recap is unchanged.' : 'No public comments available.');
+    let token = initialComments(data) || reusable?.token;
+    const missingList = deeper ? 'YouTube did not send the comment list again. The quick recap is unchanged.' : 'YouTube did not return a public comment list.';
+    if (!token && (location.hostname !== 'm.youtube.com' || clientName !== 'MWEB')) throw error(missingList);
     if (!clientVersion && current()) {
       // Several cold cards can fail together. Share one anonymous setup lookup, not
       // another comment load; only take the version for this exact site and client.
@@ -426,10 +427,20 @@
     api.searchParams.set('prettyPrint', 'false');
     if (typeof cfg.INNERTUBE_API_KEY === 'string' && /^[\w-]{20,80}$/.test(cfg.INNERTUBE_API_KEY)) api.searchParams.set('key', cfg.INNERTUBE_API_KEY);
     const headers = {'Content-Type':'application/json','X-Youtube-Client-Name':clientName === 'MWEB' ? '2' : '1','X-Youtube-Client-Version':clientVersion};
-    const load = async (continuation, additional = false) => {
+    const requestNext = async (fields) => {
       if (!current()) throw error('Comment recap canceled for this page.', 'canceled');
-      return commentPage(await get(api, {method:'POST',headers,body:JSON.stringify({context:{client},continuation})}, true), additional);
+      return get(api, {method:'POST',headers,body:JSON.stringify({context:{client},...fields})}, true);
     };
+    if (!token) {
+      // Mobile watch HTML can omit the comment panel. Ask the same anonymous
+      // client for the watch data, then follow only its exact video's comment link.
+      const setup = await requestNext({videoId:id});
+      if (setup?.currentVideoEndpoint?.watchEndpoint?.videoId !== id)
+        throw error('YouTube did not verify the mobile comment list for this video.');
+      token = initialComments(setup);
+      if (!token) throw error(missingList);
+    }
+    const load = async (continuation, additional = false) => commentPage(await requestNext({continuation}), additional);
     const first = reusable?.token === token ? reusable.first : await load(token);
     if (first.wrongSort) throw error('YouTube did not return Top comments in the first batch.');
     if (first.disabled) throw error('Comments are off or empty.');
