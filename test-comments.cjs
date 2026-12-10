@@ -35,9 +35,9 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
-const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,status,listeners};})();';
+const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,DEEP_CACHE}; function scheduleAuto() {} function canAuto() {return false;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
-let sent=[], selected=old, active=true, htmlOverride=null;
+let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null;
 const payloads=[]; let plan=[];
 const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeout,clearTimeout,
   location:new URL('https://m.youtube.com/feed/subscriptions'),navigator:{language:'en-CA'},
@@ -59,9 +59,21 @@ const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeo
     if(url.pathname==='/watch')return {ok:true,text:async()=>htmlOverride??watch(url.searchParams.get('v'))};
     assert.equal(url.pathname,'/youtubei/v1/next');
     assert.deepEqual(Object.keys(body.context.client).sort(),['clientName','clientVersion','gl','hl']);
-    const id=body.continuation.replace(/-initial$/,'');assert.equal(body.continuation,id+'-initial');
-    const first=reply({id,n:0,next:id+'-more',modernMode:id===modern,disabled:id===closed,wrongSort:id==='wrongSort01'});
-    return {ok:true,json:async()=>first};
+    const match=/^([\w-]{11})-(initial|more)$/.exec(body.continuation);
+    assert.ok(match,'must never follow a reply, unrelated token, or third page: '+body.continuation);
+    const [,id,kind]=match;
+    const more=kind==='more';
+    const target=more && pageCase==='reply-page' ? 'comments-section-replies' : 'comments-section';
+    const first=reply({id,n:more?(pageCase==='duplicates'?0:18):0,target,
+      next:more?id+'-third':pageCase==='no-next'?null:pageCase==='same-token'?id+'-initial':id+'-more',
+      modernMode:id===modern,disabled:id===closed,wrongSort:id==='wrongSort01'||(more&&pageCase==='wrong-sort')});
+    if(!more&&pageCase==='no-next') {
+      // A reply continuation and another video's recommendation cursor are not eligible.
+      first.onResponseReceivedEndpoints.push({appendContinuationItemsAction:{targetId:'comments-section-replies',
+        continuationItems:[{commentThreadRenderer:{}},cont('reply-wrong')]}});
+    }
+    const notify=!more&&onFirst;
+    return {ok:true,json:async()=>{if(notify) notify();return first;}};
   }
 });
 vm.runInContext(main,box);
@@ -114,6 +126,52 @@ const f=box.testAPI;
   g.set('youtube-ask-tldr:auto-comments-v1',true);
   const out=await f.request({id:old,card,title:'',short:false},'fake-key',box.location.href);
   assert.equal(out.count,20);
+  const ui = {id:old,card,title:'',short:false,box:{isConnected:true},body:{},label:{},button:{},deepButton:{},note:{}};
+  f.listeners.set(old,{views:new Set([ui])});
+  f.status(old,null);
+  assert.equal(ui.deepButton.textContent,'Go deeper');
+  assert.equal(ui.deepButton.hidden,false);
+  const shallow=f.cache(old);
+  const modelStart=payloads.length;
+  for(const mode of ['no-next','same-token','duplicates','wrong-sort','reply-page']) {
+    pageCase=mode; sent=[];
+    await assert.rejects(f.fetchPublicComments(old,true),e=>e.kind==='no-more');
+    assert.equal(sent.length,['no-next','same-token'].includes(mode)?2:3);
+  }
+  pageCase='no-next'; sent=[];
+  await f.runDeeper(ui);
+  assert.match(ui.note.textContent,/No more top-level/);
+  assert.equal(payloads.length,modelStart,'no extra comments must not spend a request');
+  assert.match(ui.label.textContent,/^Comment recap/);
+  pageCase='normal'; sent=[];
+  onFirst=()=>{ui.box.isConnected=false;};
+  await f.runDeeper(ui);
+  onFirst=null; ui.box.isConnected=true;
+  assert.equal(sent.length,2,'stale card never requests more');
+  assert.equal(payloads.length,modelStart,'stale card never sends a model request');
+  // Previous tests above deliberately consumed slots with manual requests only.
+  sent=[];
+  await Promise.all([f.runDeeper(ui),f.runDeeper(ui)]);
+  assert.deepEqual(sent.slice(1).map(x=>x.body.continuation),[old+'-initial',old+'-more']);
+  assert.equal(payloads.length,modelStart+1,'duplicate clicks run once');
+  const expandedPrompt=JSON.parse(payloads.at(-1).data).input[0].text;
+  const expandedRows=JSON.parse(expandedPrompt.split('Comments, in YouTube Top comments order: ')[1]);
+  assert.equal(expandedRows.length,38,'dedupe extra rows against the first batch');
+  assert.match(expandedRows.at(-1),/Viewer comment 37/);
+  assert.doesNotMatch(expandedPrompt,/DO NOT|evil\.example|private-handle/);
+  assert.match(ui.label.textContent,/^Deeper recap · 38 top comments/);
+  assert.equal(f.cache(old,f.DEEP_CACHE).count,38);
+  assert.equal(f.cache(old).text,shallow.text,'expanded does not overwrite automatic recap');
+  assert.equal(ui.deepButton.textContent,'Back to quick recap');
+  sent=[];
+  await f.runDeeper(ui);
+  assert.match(ui.label.textContent,/^Comment recap · 20 top comments/);
+  await f.runDeeper(ui);
+  assert.match(ui.label.textContent,/^Deeper recap/);
+  assert.equal(sent.length,0,'toggling uses the cache');
+  assert.equal(payloads.length,modelStart+1);
+  f.listeners.delete(old);
+  console.log('PASS: Go deeper only on demand, one extra top-level page, scoped cursor, dedupe, no-op without new content, stale card guard, separate cache.');
   const d=JSON.parse(payloads[0].data);
   assert.equal(d.store,false);
   assert.deepEqual(d.input.map(x=>x.type),['text']);

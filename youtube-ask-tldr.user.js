@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.4
+// @version      0.3.5
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -45,7 +45,7 @@
     {id:'qwen/qwen3.8-27b:free',label:'Qwen',cache:'qwen'},
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
-  const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v3:';
+  const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v3:', DEEP_CACHE = PREFIX + 'comments-deeper-v1:';
   const RESPONSE_FORMAT = { type:'text', mime_type:'application/json', schema:{
     type:'object', properties:{
       grounded:{type:'boolean', description:'True only when the summary is supported by the supplied comments.'},
@@ -157,7 +157,7 @@
     return !!now && now.id === view.id && now.title === view.title && now.short === view.short;
   }
 
-  const COMMENT_SAMPLE = 20, COMMENT_BYTES = 7800;
+  const COMMENT_SAMPLE = 20, COMMENT_BYTES = 7800, DEEP_SAMPLE = 40;
   const COMMENT_TIMEOUT = 9000;
   const COMMENT_CONTEXT = /^(?:comments-section|comments-entry-point|engagement-panel-comments-section)(?:$|-)/i;
 
@@ -251,7 +251,7 @@
     }
     return '';
   }
-  function commentPage(data) {
+  function commentPage(data, additional = false) {
     const entities = new Map();
     for (const n of objects(data.frameworkUpdates?.entityBatchUpdate?.mutations)) {
       const p = n.payload?.commentEntityPayload;
@@ -272,10 +272,30 @@
         if (!v?.targetId && Array.isArray(items) && items.some(x => x.commentThreadRenderer || x.commentsHeaderRenderer)) chunks.push(items);
       }
     }
+    // Only take a next-page token from the tail of a direct, identified Top
+    // comment list. The parser may tolerate other envelopes for first-page text.
+    const tokens = new Set(), confirmed = [];
+    const envelopes = [...(Array.isArray(data.onResponseReceivedEndpoints) ? data.onResponseReceivedEndpoints : []),
+      ...(Array.isArray(data.onResponseReceivedActions) ? data.onResponseReceivedActions : [])];
+    for (const envelope of envelopes) {
+      const v = envelope?.reloadContinuationItemsCommand || envelope?.appendContinuationItemsAction;
+      const items = v?.continuationItems;
+      if (COMMENT_CONTEXT.test(v?.targetId || '') && !/(?:repl|live|sort)/i.test(v.targetId) && Array.isArray(items)) collect(items);
+    }
+    const legacy = data.continuationContents?.itemSectionContinuation?.contents;
+    if (Array.isArray(legacy)) collect(legacy);
+    function collect(items) {
+      if (!items.some(x => x?.commentThreadRenderer)) return;
+      confirmed.push(items);
+      const endpoint = items.at(-1)?.continuationItemRenderer;
+      const next = commentToken(endpoint?.continuationEndpoint) || commentToken(endpoint?.button?.buttonRenderer?.command);
+      if (next) tokens.add(next);
+    }
     const rows = [];
     let disabled = false, wrongSort = false;
-    for (const items of chunks) for (const item of items) {
+    for (const items of additional ? confirmed : chunks) for (const item of items) {
       const thread = item.commentThreadRenderer;
+      if (additional && !thread && !item.commentsHeaderRenderer && !item.messageRenderer) continue;
       const old = thread?.comment?.commentRenderer || item.commentRenderer;
       const view = thread?.commentViewModel?.commentViewModel || thread?.commentViewModel || item.commentViewModel;
       const payload = entities.get(view?.commentKey) || entities.get(view?.commentId);
@@ -289,9 +309,9 @@
       if (top && top.selected === false) wrongSort = true;
       if (item.messageRenderer && /(?:comments (?:are |have been )?(?:turned off|disabled)|no comments)/i.test(commentText(item.messageRenderer.text))) disabled = true;
     }
-    return {rows, wrongSort, disabled};
+    return {rows, wrongSort, disabled, next:tokens.size === 1 ? [...tokens][0] : ''};
   }
-  async function fetchPublicComments(id) {
+  async function fetchPublicComments(id, deeper = false, current = () => true) {
     if (!/^[\w-]{11}$/.test(id)) throw error('Invalid video link.');
     const watch = new URL('/watch', location.origin);
     watch.searchParams.set('v', id);
@@ -321,19 +341,36 @@
     api.searchParams.set('prettyPrint', 'false');
     if (typeof cfg.INNERTUBE_API_KEY === 'string' && /^[\w-]{20,80}$/.test(cfg.INNERTUBE_API_KEY)) api.searchParams.set('key', cfg.INNERTUBE_API_KEY);
     const headers = {'Content-Type':'application/json','X-Youtube-Client-Name':clientName === 'MWEB' ? '2' : '1','X-Youtube-Client-Version':clientVersion};
-    const first = commentPage(await get(api, {method:'POST',headers,body:JSON.stringify({context:{client},continuation:token})}, true));
+    const load = async (continuation, additional = false) => {
+      if (!current()) throw error('Comment recap canceled for this page.', 'canceled');
+      return commentPage(await get(api, {method:'POST',headers,body:JSON.stringify({context:{client},continuation})}, true), additional);
+    };
+    const first = await load(token);
     if (first.wrongSort) throw error('YouTube did not return Top comments in the first batch.');
     if (first.disabled) throw error('Comments are off or empty.');
     const rows = new Map(), texts = new Set(), encoder = new TextEncoder();
     let size = 0;
-    for (const r of first.rows) {
-      if (rows.has(r.id) || texts.has(r.text)) continue;
-      size += encoder.encode(r.text).length;
-      if (size > COMMENT_BYTES || rows.size >= COMMENT_SAMPLE) break;
-      texts.add(r.text);
-      rows.set(r.id, r.text);
-    }
+    const sample = (batch, limit, bytes) => {
+      for (const r of batch) {
+        if (rows.has(r.id) || texts.has(r.text)) continue;
+        if (rows.size >= limit) break;
+        const cost = encoder.encode(r.text).length;
+        if (size + cost > bytes) break;
+        size += cost;
+        texts.add(r.text);
+        rows.set(r.id, r.text);
+      }
+    };
+    sample(first.rows, COMMENT_SAMPLE, COMMENT_BYTES);
     if (!rows.size) throw error('No public comments could be loaded.');
+    if (!deeper) return [...rows.values()];
+    const baseline = rows.size;
+    sample(first.rows, DEEP_SAMPLE, COMMENT_BYTES * 2);
+    if (rows.size < DEEP_SAMPLE && first.next && first.next !== token) {
+      const extra = await load(first.next, true);
+      if (!extra.disabled && !extra.wrongSort) sample(extra.rows, DEEP_SAMPLE, COMMENT_BYTES * 2);
+    }
+    if (rows.size === baseline) throw error('No more top-level comments were available.', 'no-more');
     return [...rows.values()];
   }
 
@@ -377,9 +414,19 @@
     try { GM_setValue(KEY, key); } catch { return ''; }
     return getKey() === key ? key : '';
   }
-  function cache(id) {
-    const record = GM_getValue(CACHE + id, null);
+  function cache(id, namespace = CACHE) {
+    const record = GM_getValue(namespace + id, null);
     return record?.id === id && typeof record.text === 'string' && Number.isInteger(record.count) && record.count > 0 && Date.now() - record.at < 24*60*60*1000 ? record : null;
+  }
+  function saveRecap(namespace, id, value) {
+    const at = Date.now();
+    GM_setValue(namespace + id, {id, ...value, at});
+    const index = GM_getValue(namespace + 'index', []);
+    const kept = [{id,at}, ...(Array.isArray(index) ? index : []).filter(x => x?.id !== id)];
+    const active = kept.filter(x => typeof x?.id === 'string' && at-x.at < 24*60*60*1000).slice(0,250);
+    const activeIds = new Set(active.map(x => x.id));
+    for (const entry of kept) if (/^[\w-]{11}$/.test(entry?.id || '') && !activeIds.has(entry.id)) GM_deleteValue(namespace + entry.id);
+    GM_setValue(namespace + 'index',active);
   }
   function autoEnabled() { return GM_getValue(AUTO, false) === true; }
   function firstUncachedView() {
@@ -393,14 +440,15 @@
   }
   function status(id, first = firstUncachedView()) {
     for (const view of listeners.get(id)?.views || []) {
-      const cached = cache(id);
+      const expanded = view.expanded ? cache(id, DEEP_CACHE) : null;
+      const cached = expanded || cache(id);
       if (!liveView(view)) { view.box.hidden = true; continue; }
       const summary = cached ? takeawayText(cached.text) : '';
       const enabled = autoEnabled(), key = getKey();
       const setup = !summary && view === first && (!enabled || !key);
       view.body.textContent = summary;
       view.body.hidden = !summary;
-      view.label.textContent = summary ? ('Comment recap · ' + cached.count + ' top ' + (cached.count === 1 ? 'comment' : 'comments') + (cached.provider === 'qwen' ? ' · Qwen backup' : cached.provider === 'gemma' ? ' · Gemma backup' : '')) : '';
+      view.label.textContent = summary ? ((expanded ? 'Deeper recap · ' : 'Comment recap · ') + cached.count + ' top ' + (cached.count === 1 ? 'comment' : 'comments') + (cached.provider === 'qwen' ? ' · Qwen backup' : cached.provider === 'gemma' ? ' · Gemma backup' : '')) : '';
       view.label.hidden = !summary;
       view.button.hidden = !setup;
       view.button.textContent = key ? 'Enable comment recaps' : 'Set key for comment recaps';
@@ -408,6 +456,12 @@
       view.note.textContent = summary ? '' : inFlight.has(id) ? 'Reading top comments…' :
         (view === first && enabled && key && (pause || (cooldownUntil && 'Gemini’s per-minute limit was reached. Retrying visible recaps after a cooldown.') || (waitingForBudget && 'More recaps will load when the free-tier request window clears.'))) ||
         (enabled && key && pending.has(id) && 'Comment recap will retry when onscreen.') || error || '';
+      if (view.deepButton) {
+        view.deepButton.hidden = !summary || !enabled || !key;
+        view.deepButton.disabled = inFlight.has(id);
+        view.deepButton.textContent = expanded ? 'Back to quick recap' : 'Go deeper';
+        if (view.deepBusy || view.deepNote) view.note.textContent = view.deepBusy ? 'Reading more top comments…' : view.deepNote;
+      }
       view.note.hidden = !view.note.textContent;
       view.box.hidden = !summary && !setup && view.note.hidden;
     }
@@ -555,11 +609,11 @@
     });
   }
 
-  async function request(view,key,page,recoveryItem=null) {
-    const current = () => liveView(view) && location.href === page && key === getKey() && autoEnabled() && !navigating;
+  async function request(view,key,page,recoveryItem=null,deeper=false) {
+    const current = () => (!deeper || view.box?.isConnected) && liveView(view) && location.href === page && key === getKey() && autoEnabled() && !navigating;
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
     starts.push(Date.now());
-    const comments = recoveryItem?.comments || await fetchPublicComments(view.id);
+    const comments = recoveryItem?.comments || await fetchPublicComments(view.id,deeper,current);
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
     const prompt = recapPrompt(comments), today = dayFormat.format(new Date());
     const backup = async () => {
@@ -654,14 +708,7 @@
     try {
       const value = await request(view,key,page,fallback);
       if (key === getKey() && autoEnabled() && liveView(view) && location.href === page && !navigating) {
-        const at = Date.now();
-        GM_setValue(CACHE + id, {id, ...value, at});
-        const index = GM_getValue(CACHE + 'index', []);
-        const kept = [{id,at}, ...(Array.isArray(index) ? index : []).filter(x => x?.id !== id)];
-        const active = kept.filter(x => typeof x?.id === 'string' && at-x.at < 24*60*60*1000).slice(0,250);
-        const activeIds = new Set(active.map(x => x.id));
-        for (const entry of kept) if (/^[\w-]{11}$/.test(entry?.id || '') && !activeIds.has(entry.id)) GM_deleteValue(CACHE + entry.id);
-        GM_setValue(CACHE + 'index',active);
+        saveRecap(CACHE, id, value);
       }
     } catch (err) {
       if (err?.kind === 'canceled' || key !== getKey() || page !== location.href || navigating) return;
@@ -693,6 +740,49 @@
       // Other cards never wait for this one, even if Google times out.
       status(id);
       if (pause || cooldownUntil) refresh();
+      scheduleAuto();
+      scheduleRecovery();
+    }
+  }
+  async function runDeeper(view) {
+    const {id} = view, key = getKey(), page = location.href;
+    const current = () => view.box?.isConnected && liveView(view) && location.href === page &&
+      key === getKey() && !!key && autoEnabled() && !navigating;
+    if (!current() || inFlight.has(id)) return;
+    view.deepNote = '';
+    if (view.expanded) {
+      view.expanded = false;
+      status(id);
+      return;
+    }
+    const expanded = cache(id, DEEP_CACHE);
+    if (expanded) {
+      view.expanded = true;
+      status(id);
+      return;
+    }
+    if (pause || cooldownUntil || inFlight.size >= MAX_VIDEOS || !normalSlots()) {
+      view.deepNote = pause || 'Recap queue is busy. Try Go deeper again shortly.';
+      status(id);
+      return;
+    }
+    inFlight.add(id);
+    view.deepBusy = true;
+    status(id);
+    try {
+      const value = await request(view,key,page,null,true);
+      if (!current()) return;
+      saveRecap(DEEP_CACHE,id,value);
+      view.expanded = true;
+    } catch (err) {
+      if (current() && err?.kind !== 'canceled') {
+        view.deepNote = err?.message || 'Could not load a deeper recap.';
+        if (err?.kind === 'rate' && !pause) cooldown(err.delay,page);
+      }
+    } finally {
+      view.deepBusy = false;
+      inFlight.delete(id);
+      status(id);
       scheduleAuto();
       scheduleRecovery();
     }
@@ -826,8 +916,16 @@
       event.stopPropagation();
       if (event.isTrusted) enableWithConsent();
     });
-    box.append(label, body, button, note);
-    const view = { id, card, box, label, body, button, note, short, title };
+    const deepButton = node('button','yat-button yat-deeper','Go deeper');
+    deepButton.type = 'button';
+    deepButton.hidden = true;
+    const view = { id, card, box, label, body, button, deepButton, note, short, title };
+    deepButton.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.isTrusted) void runDeeper(view);
+    });
+    box.append(label, body, button, deepButton, note);
     let record = listeners.get(id);
     if (!record) {
       record = { views: new Set(), handle: GM_addValueChangeListener(CACHE + id, () => status(id)) };
@@ -938,6 +1036,7 @@
     '.yat-box:has(.yat-paragraph:not([hidden])){background:#eef0f3;border-radius:6px;padding:5px 7px}',
     '.yat-paragraph{margin:0;white-space:pre-line;overflow-wrap:anywhere;color:inherit}',
     '.yat-button{font:600 12px/1.4 Roboto,Arial,sans-serif;color:#202124;background:#eef0f3;border:1px solid #a1a8b2;border-radius:9px;padding:2px 7px;cursor:pointer}',
+    '.yat-deeper{margin-top:4px}',
     '.yat-note{display:block;margin-top:2px}',
     'html [data-yat-short-fit]:has(.yat-short:not([hidden])){height:auto!important;block-size:auto!important;max-height:none!important;max-block-size:none!important;min-block-size:min-content!important}',
     '.yat-short{font-size:12px;position:static}.yat-short .yat-paragraph{display:block}',
