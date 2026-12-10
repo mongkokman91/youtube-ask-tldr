@@ -35,7 +35,7 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
-const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,DEEP_CACHE,inFlight,starts,publicCommentClients,recentFirstBatches,setupLookups}; function scheduleAuto() {} function canAuto() {return false;} })();';
+const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,recapPrompt,watchTarget,liveView,DETAIL,DEEP_CACHE,inFlight,starts,publicCommentClients,recentFirstBatches,setupLookups}; function scheduleAuto() {} function canAuto() {return false;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
 let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null, homeConfig='';
 const payloads=[]; let plan=[];
@@ -80,6 +80,39 @@ const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeo
 vm.runInContext(main,box);
 const f=box.testAPI;
 (async()=>{
+  assert.equal(f.detailLevel(),'short','short is the default for fresh and upgraded installs');
+  assert.match(f.recapPrompt(['A tested setting']),/25–45 words/);
+  g.set(f.DETAIL,'detailed');
+  assert.match(f.recapPrompt(['A tested setting']),/80–130 words/);
+  g.set(f.DETAIL,'bogus');
+  assert.equal(f.detailLevel(),'short');
+  const baseLocation=box.location, selectBefore=box.document.querySelector;
+  const slot={isConnected:true,closest:()=>null};
+  let displayed=old, selectors=[];
+  const root={isConnected:true,closest:()=>null,getAttribute:()=>displayed,
+    querySelector:s=>{selectors.push(s);return slot;}};
+  box.document.querySelector=s=>{selectors.push(s);return root;};
+  for(const host of ['m.youtube.com','www.youtube.com']){
+    box.location=new URL('https://'+host+'/watch?v='+old);
+    selectors=[];
+    assert.equal(f.watchTarget().id,old);
+    assert.equal(f.watchTarget().parent,slot);
+    assert.match(selectors[0],host.startsWith('m.')?/ytm-watch/:/ytd-watch-flexy/);
+    assert.match(selectors[1],host.startsWith('m.')?/ytm-slim-video-metadata/:/#below/);
+    assert.equal(f.liveView({watch:true,id:old,card:root,box:{parentElement:slot}}),true);
+    displayed=modern;
+    assert.equal(f.watchTarget(),null,'a recycled player cannot render the old video recap');
+    displayed=old;
+    box.location.searchParams.set('list','RDabc');
+    assert.equal(f.watchTarget(),null,'mixes are not sampled');
+  }
+  box.location=baseLocation;box.document.querySelector=selectBefore;
+  g.set('youtube-ask-tldr:comments-v5:short:'+old,{id:old,text:'Short result.',count:20,at:Date.now()});
+  g.set('youtube-ask-tldr:comments-v5:detailed:'+old,{id:old,text:'Longer result.',count:20,at:Date.now()});
+  assert.equal(f.cache(old).text,'Short result.');
+  g.set(f.DETAIL,'detailed');
+  assert.equal(f.cache(old).text,'Longer result.');
+  g.set(f.DETAIL,'balanced');
   assert.equal(f.initialObject(watch(old),'ytInitialData').currentVideoEndpoint.watchEndpoint.videoId,old);
   assert.equal(f.initialComments(f.initialObject(watch(old),'ytInitialData')),old+'-initial');
   for(const id of [old,modern]){
