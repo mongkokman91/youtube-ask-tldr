@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.10
+// @version      0.3.11
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -159,7 +159,7 @@
 
   const COMMENT_SAMPLE = 20, COMMENT_BYTES = 7800, DEEP_SAMPLE = 40;
   const COMMENT_TIMEOUT = 9000, CLIENT_VERSION_MAX_AGE = 10 * 60000;
-  const publicCommentClients = new Map(), recentFirstBatches = new Map();
+  const publicCommentClients = new Map(), recentFirstBatches = new Map(), setupLookups = new Map();
   const THIN_COMMENTS = 'No concrete takeaways in the first batch.';
   const COMMENT_CONTEXT = /^(?:comments-section|comments-entry-point|engagement-panel-comments-section)(?:$|-)/i;
 
@@ -358,10 +358,28 @@
       ? candidate : null;
     const explicitVersion = commentClientVersion(cfg, html);
     const age = Date.now() - (recentClient?.at || 0);
-    const clientVersion = explicitVersion || visibleClientVersion(clientName) || (age >= 0 && age < CLIENT_VERSION_MAX_AGE &&
+    let clientVersion = explicitVersion || visibleClientVersion(clientName) || (age >= 0 && age < CLIENT_VERSION_MAX_AGE &&
       /^\d+(?:\.\d+){1,5}$/.test(recentClient?.version || '') ? recentClient.version : '');
     const token = initialComments(data) || reusable?.token;
     if (!token) throw error(deeper ? 'YouTube did not send the comment list again. The quick recap is unchanged.' : 'No public comments available.');
+    if (!clientVersion && current()) {
+      // Several cold cards can fail together. Share one anonymous setup lookup, not
+      // another comment load; only take the version for this exact site and client.
+      let job = setupLookups.get(clientKey);
+      const expected = location.hostname === 'm.youtube.com' ? 'MWEB' : 'WEB';
+      if (clientName === expected) {
+        if (!job || Date.now()-job.at > 60000) {
+          const promise = get(new URL('/',location.origin),{cache:'no-cache'},false)
+            .then(body => {
+              const config = ytConfig(body), reported = config.INNERTUBE_CONTEXT?.client?.clientName;
+              return reported && reported !== clientName ? '' : commentClientVersion(config,'');
+            }).catch(() => '');
+          job = {at:Date.now(),promise};
+          setupLookups.set(clientKey,job);
+        }
+        clientVersion = await job.promise;
+      }
+    }
     if (!clientVersion) throw error('YouTube did not provide the setup needed to read comments. Try reloading YouTube.');
     const client = {clientName, clientVersion, hl:'en', gl:'US'};
     const api = new URL('/youtubei/v1/next', location.origin);
@@ -406,7 +424,14 @@
     sample(first.rows, DEEP_SAMPLE, COMMENT_BYTES * 2);
     if (rows.size < DEEP_SAMPLE && first.next && first.next !== token) {
       const extra = await load(first.next, true);
-      if (!extra.disabled && !extra.wrongSort) sample(extra.rows, DEEP_SAMPLE, COMMENT_BYTES * 2);
+      if (extra.disabled || extra.wrongSort || !extra.rows.length) {
+        if (rows.size === baseline) throw error('YouTube’s next comment batch could not be read. The quick recap is unchanged.','extra-unreadable');
+      } else {
+        const before = rows.size;
+        sample(extra.rows, DEEP_SAMPLE, COMMENT_BYTES * 2);
+        if (rows.size === baseline && rows.size === before)
+          throw error('The next batch added no new usable comments.','duplicates');
+      }
     }
     if (rows.size === baseline) throw error('No more top-level comments were available.', 'no-more');
     return [...rows.values()];

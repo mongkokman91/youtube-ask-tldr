@@ -35,9 +35,9 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
-const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,DEEP_CACHE,inFlight,starts,publicCommentClients,recentFirstBatches}; function scheduleAuto() {} function canAuto() {return false;} })();';
+const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,DEEP_CACHE,inFlight,starts,publicCommentClients,recentFirstBatches,setupLookups}; function scheduleAuto() {} function canAuto() {return false;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
-let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null;
+let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null, homeConfig='';
 const payloads=[]; let plan=[];
 const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeout,clearTimeout,
   location:new URL('https://m.youtube.com/feed/subscriptions'),navigator:{language:'en-CA'},
@@ -56,6 +56,7 @@ const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeo
     const body=init.body&&JSON.parse(init.body);
     sent.push({url:String(url),init,body});
     assert.equal(url.hostname,'m.youtube.com');assert.equal(init.credentials,'omit');assert.equal(init.redirect,'error');
+    if(url.pathname==='/') return {ok:true,text:async()=>homeConfig};
     if(url.pathname==='/watch')return {ok:true,text:async()=>htmlOverride??watch(url.searchParams.get('v'))};
     assert.equal(url.pathname,'/youtubei/v1/next');
     assert.deepEqual(Object.keys(body.context.client).sort(),['clientName','clientVersion','gl','hl']);
@@ -128,7 +129,12 @@ const f=box.testAPI;
   f.publicCommentClients.set('https://m.youtube.com|MWEB',{...verified,at:Date.now()-11*60000});
   sent=[];
   await assert.rejects(f.fetchPublicComments(old,true),e=>/YouTube did not provide the setup/.test(e.message));
-  assert.equal(sent.length,1,'expired versions are not reused');
+  assert.equal(sent.length,2,'expired versions are not reused even after an empty setup lookup');
+  homeConfig='ytcfg.set("INNERTUBE_CLIENT_VERSION", "2.20261209.01.00")';
+  f.setupLookups.clear(); sent=[];
+  assert.equal((await f.fetchPublicComments(old,true)).length,38);
+  assert.deepEqual(sent.map(x=>new URL(x.url).pathname),['/watch','/','/youtubei/v1/next','/youtubei/v1/next']);
+  homeConfig=''; f.setupLookups.clear();
   box.document.scripts=[{textContent:'ytcfg.set("INNERTUBE_CLIENT_VERSION", "2.20261209.01.00")'}];
   assert.equal((await f.fetchPublicComments(old,true)).length,38,'same-site page setup can bootstrap a cold start');
   box.document.scripts=[];
@@ -168,7 +174,8 @@ const f=box.testAPI;
   const modelStart=payloads.length;
   for(const mode of ['no-next','same-token','duplicates','wrong-sort','reply-page']) {
     pageCase=mode; sent=[];
-    await assert.rejects(f.fetchPublicComments(old,true),e=>e.kind==='no-more');
+    const kind=['wrong-sort','reply-page'].includes(mode)?'extra-unreadable':mode==='duplicates'?'duplicates':'no-more';
+    await assert.rejects(f.fetchPublicComments(old,true),e=>e.kind===kind);
     assert.equal(sent.length,['no-next','same-token'].includes(mode)?2:3);
   }
   pageCase='no-next'; sent=[];
