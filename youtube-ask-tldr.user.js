@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.7
+// @version      0.3.8
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -94,7 +94,7 @@
     return typeof key === 'string' && /^sk-or-[a-zA-Z0-9_-]{12,180}$/.test(key) ? key : '';
   }
   const seen = new Map(), listeners = new Map(), errors = new Map();
-  const inFlight = new Set();
+  const inFlight = new Set(), deepWaiting = new Set();
   let batchPage = '', firstWave = true, scrollPermit = 0, gestureAt = 0, resumeWave = false;
   let scrollTop = window.scrollY;
   let pause = '', navigating = false, scanTimer, autoTimer;
@@ -460,9 +460,10 @@
       if (view.deepButton) {
         const thin = error === THIN_COMMENTS;
         view.deepButton.hidden = (!summary && !thin) || !enabled || !key;
-        view.deepButton.disabled = inFlight.has(id);
+        view.deepButton.disabled = inFlight.has(id) || deepWaiting.has(id);
         view.deepButton.textContent = expanded ? (cache(id) ? 'Back to quick recap' : 'Close deeper recap') : 'Go deeper';
-        if (view.deepBusy || view.deepNote) view.note.textContent = view.deepBusy ? 'Reading more top comments…' : view.deepNote;
+        if (deepWaiting.has(id)) view.note.textContent = 'Deeper recap queued. No need to click again.';
+        else if (view.deepBusy || view.deepNote) view.note.textContent = view.deepBusy ? 'Reading more top comments…' : view.deepNote;
       }
       view.note.hidden = !view.note.textContent;
       view.box.hidden = !summary && !setup && view.note.hidden;
@@ -670,7 +671,7 @@
     pending.clear();
   }
   function scheduleRecovery() {
-    if (!canAuto() || !pending.size || inFlight.size >= MAX_VIDEOS) return;
+    if (!canAuto() || deepWaiting.size || !pending.size || inFlight.size >= MAX_VIDEOS) return;
     clearTimeout(pendingTimer);
     pendingTimer = undefined;
     const now = Date.now(), page = location.href;
@@ -749,7 +750,7 @@
     const {id} = view, key = getKey(), page = location.href;
     const current = () => view.box?.isConnected && liveView(view) && location.href === page &&
       key === getKey() && !!key && autoEnabled() && !navigating;
-    if (!current() || inFlight.has(id)) return;
+    if (!current() || inFlight.has(id) || deepWaiting.has(id)) return;
     view.deepNote = '';
     if (view.expanded) {
       view.expanded = false;
@@ -762,15 +763,30 @@
       status(id);
       return;
     }
-    if (pause || cooldownUntil || inFlight.size >= MAX_VIDEOS || !normalSlots()) {
-      view.deepNote = pause || 'Recap queue is busy. Try Go deeper again shortly.';
+    if (deepWaiting.size >= 8) {
+      view.deepNote = 'Too many deeper recaps queued. Try again when one finishes.';
       status(id);
       return;
     }
-    inFlight.add(id);
-    view.deepBusy = true;
+    const expires = Date.now() + 5 * 60000;
+    let started = false;
+    deepWaiting.add(id);
     status(id);
     try {
+      while (current()) {
+        if (pause) { view.deepNote = pause; return; }
+        if (Date.now() >= expires) { view.deepNote = 'The deeper recap timed out while waiting for a free request slot.'; return; }
+        trimWindow(starts);
+        if (deepWaiting.values().next().value === id && inFlight.size < MAX_VIDEOS &&
+            starts.length < TOTAL_PER_WINDOW && !cooldownUntil) break;
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }
+      if (!current()) return;
+      deepWaiting.delete(id);
+      inFlight.add(id);
+      started = true;
+      view.deepBusy = true;
+      status(id);
       const value = await request(view,key,page,null,true);
       if (!current()) return;
       saveRecap(DEEP_CACHE,id,value);
@@ -783,7 +799,8 @@
       }
     } finally {
       view.deepBusy = false;
-      inFlight.delete(id);
+      if (started) inFlight.delete(id);
+      else deepWaiting.delete(id);
       status(id);
       scheduleAuto();
       scheduleRecovery();
@@ -811,12 +828,12 @@
     return bottom > 0 && top < window.innerHeight * 1.5;
   }
   function scheduleAuto() {
-    if (autoTimer || !canAuto()) return;
+    if (autoTimer || deepWaiting.size || !canAuto()) return;
     const page = location.href;
     if (batchPage === page && !firstWave && !resumeWave && !recovery && Date.now() > scrollPermit) return;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
-      if (!canAuto()) return;
+      if (!canAuto() || deepWaiting.size) return;
       if (page !== location.href) { scheduleAuto(); return; }
       if (batchPage !== page) { cancelBudgetWake(); batchPage = page; firstWave = true; scrollPermit = 0; }
       if (recovery && limitedPage !== page) clearCooldown();
