@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.5
+// @version      0.3.6
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -159,6 +159,7 @@
 
   const COMMENT_SAMPLE = 20, COMMENT_BYTES = 7800, DEEP_SAMPLE = 40;
   const COMMENT_TIMEOUT = 9000;
+  const THIN_COMMENTS = 'No concrete takeaways in the first batch.';
   const COMMENT_CONTEXT = /^(?:comments-section|comments-entry-point|engagement-panel-comments-section)(?:$|-)/i;
 
   function* objects(value) {
@@ -457,9 +458,10 @@
         (view === first && enabled && key && (pause || (cooldownUntil && 'Gemini’s per-minute limit was reached. Retrying visible recaps after a cooldown.') || (waitingForBudget && 'More recaps will load when the free-tier request window clears.'))) ||
         (enabled && key && pending.has(id) && 'Comment recap will retry when onscreen.') || error || '';
       if (view.deepButton) {
-        view.deepButton.hidden = !summary || !enabled || !key;
+        const thin = error === THIN_COMMENTS;
+        view.deepButton.hidden = (!summary && !thin) || !enabled || !key;
         view.deepButton.disabled = inFlight.has(id);
-        view.deepButton.textContent = expanded ? 'Back to quick recap' : 'Go deeper';
+        view.deepButton.textContent = expanded ? (cache(id) ? 'Back to quick recap' : 'Close deeper recap') : 'Go deeper';
         if (view.deepBusy || view.deepNote) view.note.textContent = view.deepBusy ? 'Reading more top comments…' : view.deepNote;
       }
       view.note.hidden = !view.note.textContent;
@@ -536,7 +538,7 @@
             if (code < 200 || code >= 300) return fail('Gemini could not summarize these comments (' + code + ').');
             try {
               const summary = answer(JSON.parse(body));
-              return summary ? settle(resolve, {text:summary, count}) : fail('Not enough useful substance in the loaded comments.', 'ungrounded');
+              return summary ? settle(resolve, {text:summary, count}) : fail(THIN_COMMENTS, 'ungrounded');
             } catch { return fail('Gemini returned an unreadable response.', 'invalid'); }
           },
           onerror: () => settle(reject, error('Could not reach Gemini for this video.', 'unavailable')),
@@ -595,7 +597,7 @@
               summary = value?.grounded === true ? takeawayText(value.summary) : '';
             } catch { return failed(label + ' returned an unreadable recap.'); }
             return summary ? finish(resolve,{text:summary,count,provider:model.cache})
-              : failed('Not enough useful substance in the loaded comments.',0,false,'ungrounded');
+              : failed(THIN_COMMENTS,0,false,'ungrounded');
           },
           onerror:() => failed('Could not reach OpenRouter.',60000,true),
           ontimeout:() => failed(label + ' free backup timed out.',60000),
@@ -776,7 +778,8 @@
       view.expanded = true;
     } catch (err) {
       if (current() && err?.kind !== 'canceled') {
-        view.deepNote = err?.message || 'Could not load a deeper recap.';
+        view.deepNote = err?.kind === 'ungrounded' ? 'No concrete takeaways in the larger sample either.' :
+          err?.message || 'Could not load a deeper recap.';
         if (err?.kind === 'rate' && !pause) cooldown(err.delay,page);
       }
     } finally {
