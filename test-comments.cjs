@@ -35,15 +35,20 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
-const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,answer,cache,request,run,status,listeners};})();';
+const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,answer,cache,ytConfig,commentClientVersion,request,run,status,listeners};})();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
 let sent=[], selected=old, active=true, htmlOverride=null;
-const payloads=[];
+const payloads=[]; let plan=[];
 const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeout,clearTimeout,
   location:new URL('https://m.youtube.com/feed/subscriptions'),navigator:{language:'en-CA'},
   window:{},document:{},GM_getValue:(k,d)=>g.get(k)??d,GM_setValue:(k,v)=>g.set(k,v),GM_deleteValue:k=>g.delete(k),
   GM_xmlhttpRequest:config=>{
     payloads.push(config);
+    if (plan.length) {
+      const next=plan.shift();
+      queueMicrotask(()=>{if (next==='timeout') config.ontimeout(); else config.onload({status:next[0],finalUrl:config.url,responseText:JSON.stringify(next[1])});});
+      return {abort(){}};
+    }
     queueMicrotask(()=>config.onload({status:200,finalUrl:config.url,responseText:JSON.stringify({status:'completed',output_text:JSON.stringify({grounded:true,summary:'Viewers praised the sound. '+'okay '.repeat(80)})})}));
     return {abort(){}};
   },
@@ -119,5 +124,46 @@ const f=box.testAPI;
   chosen.href='https://m.youtube.com/watch?v='+modern;
   await assert.rejects(f.request({id:old,card,title:'',short:false},'fake-key',box.location.href),e=>/canceled/.test(e.message));
   assert.equal(payloads.length,before,'recycled card cannot send a stale recap request');
+  chosen.href='https://m.youtube.com/watch?v='+old;
+  htmlOverride=watch(old).replace('ytcfg.set(', 'ytcfg.data_ = (').replace('ytcfg.data_ = ({', 'ytcfg.data_ = {');
+  assert.equal((await f.fetchPublicComments(old)).length,20);
+  assert.equal(f.commentClientVersion(f.ytConfig('ytcfg.set("INNERTUBE_CLIENT_VERSION", "2.20261209.01.00")'),''),
+    '2.20261209.01.00');
+  const split = '<script>data={"INNERTUBE_CONTEXT_CLIENT_VERSION":"2.20261209.01.00"}</script>';
+  assert.equal(f.commentClientVersion({INNERTUBE_CONTEXT:{client:{clientVersion:'invalid'}}},split),'2.20261209.01.00');
+  assert.equal(f.commentClientVersion({},'<script>{"clientVersion":"2.11.91"}</script>'),'');
+  htmlOverride=null;
+  const view={id:old,card,title:'',short:false}, run=(recovery=null)=>f.request(view,'fake-key',box.location.href,recovery);
+  const rpm=[429,{error:{message:'requests per minute'}}];
+  const daily=[429,{error:{message:'requests per day'}}];
+  const qwen=[200,{choices:[{finish_reason:'stop',message:{content:'{"grounded":true,"summary":"Viewers suggest checking the sound first."}'}}],usage:{cost:0}}];
+  plan=['timeout'];
+  await assert.rejects(run(),e=>e.kind==='timeout'&&e.comments.length===20);
+  assert.equal(payloads.at(-1).url,'https://generativelanguage.googleapis.com/v1beta/interactions');
+  g.set('youtube-ask-tldr:qwen-free-key-v1','sk-or-local-test-only-12345');
+  plan=[rpm];
+  await assert.rejects(run(),e=>e.kind==='rate');
+  assert.equal(payloads.at(-1).url,'https://generativelanguage.googleapis.com/v1beta/interactions');
+  plan=['timeout',qwen]; sent=[];
+  const backup=await run({comments:['One commenter said water hammer needs a cartridge.']});
+  assert.equal(backup.provider,'qwen');
+  assert.equal(sent.length,0,'temporary fallback reuses the already fetched comments');
+  const cfg=payloads.at(-1), raw=JSON.parse(cfg.data);
+  assert.equal(cfg.url,'https://openrouter.ai/api/v1/chat/completions');
+  assert.equal(cfg.anonymous,true);assert.equal(cfg.redirect,'error');
+  assert.equal(raw.model,'qwen/qwen3.8-27b:free');
+  assert.deepEqual(raw.provider,{allow_fallbacks:false,max_price:{prompt:0,completion:0,request:0}});
+  assert.equal(raw.models,undefined);assert.equal(raw.store,false);
+  assert.doesNotMatch(cfg.data,/fake-key/);
+  plan=[daily,qwen]; assert.equal((await run()).provider,'qwen');
+  plan=[qwen]; assert.equal((await run()).provider,'qwen','daily cap avoids another Gemini call');
+  const n=payloads.length;
+  htmlOverride=watch(modern);
+  await assert.rejects(run(),e=>e.kind==='video');
+  assert.equal(payloads.length,n,'YouTube failures never call either model');
+  htmlOverride=null;
+  plan=[[200,{choices:[],usage:{cost:0.1}}]];
+  await assert.rejects(run(),e=>/nonzero/.test(e.message));
+  console.log('PASS: config layouts, verified watch identity, free-only opt-in fallback routes and limits.');
   console.log('PASS: exact video match, single first batch, 20 max, legacy and new comment formats, no reply or second batch, private/disabled/non-top blocked, scrubbed text-only payload, consent, cache separation, uncapped takeaway format and stale card guard.');
 })().catch(e=>{console.error(e);process.exitCode=1});
