@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.2.19
+// @version      0.3.0
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.meta.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
-// @description  Show a short Gemini video preview directly under YouTube feed cards.
+// @description  Summarize up to 20 top public YouTube comments under each feed card in 50 words or fewer.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
 // @noframes
@@ -18,4 +18,6 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @connect      generativelanguage.googleapis.com
+// @grant        GM_setClipboard
+// @grant        GM_notification
 // ==/UserScript==
