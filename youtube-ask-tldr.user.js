@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.8
+// @version      0.3.9
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -158,7 +158,8 @@
   }
 
   const COMMENT_SAMPLE = 20, COMMENT_BYTES = 7800, DEEP_SAMPLE = 40;
-  const COMMENT_TIMEOUT = 9000;
+  const COMMENT_TIMEOUT = 9000, CLIENT_VERSION_MAX_AGE = 10 * 60000;
+  const publicCommentClients = new Map();
   const THIN_COMMENTS = 'No concrete takeaways in the first batch.';
   const COMMENT_CONTEXT = /^(?:comments-section|comments-entry-point|engagement-panel-comments-section)(?:$|-)/i;
 
@@ -324,7 +325,7 @@
       if (!resp.ok) throw error('YouTube comments are temporarily unavailable.', 'video');
       return asJSON ? resp.json() : resp.text();
     }
-    const html = await get(watch, {}, false);
+    const html = await get(watch, deeper ? {cache:'no-cache'} : {}, false);
     const data = initialObject(html, 'ytInitialData');
     const player = initialObject(html, 'ytInitialPlayerResponse');
     const actual = player?.videoDetails?.videoId || data?.currentVideoEndpoint?.watchEndpoint?.videoId;
@@ -333,10 +334,14 @@
       throw error('Public comments could not be verified for this video.');
     const cfg = ytConfig(html), src = cfg.INNERTUBE_CONTEXT?.client || {};
     const clientName = /^(WEB|MWEB)$/.test(src.clientName || '') ? src.clientName : location.hostname === 'm.youtube.com' ? 'MWEB' : 'WEB';
-    const clientVersion = commentClientVersion(cfg, html);
+    const clientKey = location.origin + '|' + clientName;
+    const recentClient = publicCommentClients.get(clientKey);
+    const explicitVersion = commentClientVersion(cfg, html);
+    const clientVersion = explicitVersion ||
+      (recentClient && Date.now() - recentClient.at < CLIENT_VERSION_MAX_AGE ? recentClient.version : '');
     const token = initialComments(data);
     if (!token) throw error('No public comments available.');
-    if (!clientVersion) throw error('YouTube’s comment format was unavailable.');
+    if (!clientVersion) throw error('YouTube did not provide the setup needed to read comments. Try reloading YouTube.');
     const client = {clientName, clientVersion, hl:'en', gl:'US'};
     const api = new URL('/youtubei/v1/next', location.origin);
     api.searchParams.set('prettyPrint', 'false');
@@ -364,6 +369,8 @@
     };
     sample(first.rows, COMMENT_SAMPLE, COMMENT_BYTES);
     if (!rows.size) throw error('No public comments could be loaded.');
+    // Remember only an explicit version from a verified public-video response.
+    if (explicitVersion) publicCommentClients.set(clientKey,{version:clientVersion,at:Date.now()});
     if (!deeper) return [...rows.values()];
     const baseline = rows.size;
     sample(first.rows, DEEP_SAMPLE, COMMENT_BYTES * 2);

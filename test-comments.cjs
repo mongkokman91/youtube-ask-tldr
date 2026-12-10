@@ -35,7 +35,7 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
-const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,DEEP_CACHE,inFlight,starts}; function scheduleAuto() {} function canAuto() {return false;} })();';
+const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,DEEP_CACHE,inFlight,starts,publicCommentClients}; function scheduleAuto() {} function canAuto() {return false;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
 let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null;
 const payloads=[]; let plan=[];
@@ -118,6 +118,21 @@ const f=box.testAPI;
   assert.equal(f.cache(old),null,'old practical-only recap must regenerate');
   g.set('youtube-ask-tldr:comments-v4:'+old,{id:old,text:'Cached takeaway',count:20,at:Date.now()});
   assert.equal(f.cache(old).count,20);
+  htmlOverride=watch(old).replace('"clientVersion":"2.20261209.01.00",','');
+  sent=[];
+  assert.equal((await f.fetchPublicComments(old,true)).length,38);
+  assert.equal(sent[1].body.context.client.clientVersion,'2.20261209.01.00');
+  const verified=f.publicCommentClients.get('https://m.youtube.com|MWEB');
+  f.publicCommentClients.set('https://m.youtube.com|MWEB',{...verified,at:Date.now()-11*60000});
+  sent=[];
+  await assert.rejects(f.fetchPublicComments(old,true),e=>/YouTube did not provide the setup/.test(e.message));
+  assert.equal(sent.length,1,'expired versions are not reused');
+  htmlOverride=watch(old).replace('"clientVersion":"2.20261209.01.00",','').replace('MWEB','WEB');
+  f.publicCommentClients.set('https://m.youtube.com|MWEB',verified);
+  await assert.rejects(f.fetchPublicComments(old,true),e=>/YouTube did not provide the setup/.test(e.message));
+  htmlOverride=watch(modern).replace('"clientVersion":"2.20261209.01.00",','');
+  await assert.rejects(f.fetchPublicComments(old,true),e=>/could not be verified/.test(e.message));
+  htmlOverride=null;
   const chosen={href:'https://m.youtube.com/watch?v='+old,closest:()=>null,getAttribute:()=>''};
   const card={closest:()=>null,matches:()=>false,querySelector:()=>null,querySelectorAll:()=>[chosen]};
   // Consent for the old payload never authorizes the new comment payload.
