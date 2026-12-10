@@ -8,7 +8,7 @@ Your existing Gemini key stays saved. Choose **Enable comment recaps** once beca
 
 Version 0.3.2 handles additional YouTube comment-client config formats. It still reads at most one native batch and never opens replies.
 
-**Optional Qwen backup:** In the userscript menu select **Enable Qwen free backup / set OpenRouter key**. This is off by default and requires its own key and consent. It receives the same cleaned public comment sample only after Gemini's daily cap or a second temporary failure. Minute limits still wait; missing comments and Gemini key or billing errors do not trigger it. The backup is pinned to Qwen's free model with zero price limits and no model substitution. A backup result is labeled; its key can be removed from the menu.
+**Optional automatic backups:** Select **Enable free model backups / set OpenRouter key** once in the userscript menu. After a Gemini timeout, temporary error, or quota response, the script immediately tries Qwen, then Gemma if Qwen fails. All attempts reuse the same cleaned first batch; no more YouTube comments are loaded. Both backups are pinned to free variants with zero cost limits. Shared OpenRouter key, billing, or quota errors stop the chain; missing comments never start it. If you previously enabled Qwen, select the menu once to allow Gemma too; your saved key is reused.
 
 Transcript copy, video-link copy, and the desktop progress-bar feature are unchanged.
 

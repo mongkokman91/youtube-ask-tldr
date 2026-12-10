@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.2
+// @version      0.3.3
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -41,7 +41,10 @@
   const API = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   const MODEL = 'gemini-3.5-flash-lite';
   const BACKUP_API = 'https://openrouter.ai/api/v1/chat/completions';
-  const BACKUP_MODEL = 'qwen/qwen3.8-27b:free';
+  const FREE_BACKUPS = [
+    {id:'qwen/qwen3.8-27b:free',label:'Qwen',cache:'qwen'},
+    {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
+  ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v2:';
   const RESPONSE_FORMAT = { type:'text', mime_type:'application/json', schema:{
     type:'object', properties:{
@@ -83,7 +86,9 @@
   const KEY = PREFIX + 'gemini-key', AUTO = PREFIX + 'auto-comments-v1';
   const BACKUP_KEY = PREFIX + 'qwen-free-key-v1';
   const dayFormat = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'});
-  let geminiQuotaDay = '', backupBlockedUntil = 0;
+  const CHAIN_CONSENT = PREFIX + 'openrouter-fallback-chain-v1';
+  let geminiQuotaDay = '', geminiRetryAfter = 0, backupBlockedUntil = 0;
+  const modelBlockedUntil = new Map();
   function getBackupKey() {
     const key = GM_getValue(BACKUP_KEY, '');
     return typeof key === 'string' && /^sk-or-[a-zA-Z0-9_-]{12,180}$/.test(key) ? key : '';
@@ -390,7 +395,7 @@
       const setup = !summary && view === first && (!enabled || !key);
       view.body.textContent = summary;
       view.body.hidden = !summary;
-      view.label.textContent = summary ? ('Comment recap · ' + cached.count + ' top ' + (cached.count === 1 ? 'comment' : 'comments') + (cached.provider === 'qwen' ? ' · Qwen backup' : '')) : '';
+      view.label.textContent = summary ? ('Comment recap · ' + cached.count + ' top ' + (cached.count === 1 ? 'comment' : 'comments') + (cached.provider === 'qwen' ? ' · Qwen backup' : cached.provider === 'gemma' ? ' · Gemma backup' : '')) : '';
       view.label.hidden = !summary;
       view.button.hidden = !setup;
       view.button.textContent = key ? 'Enable comment recaps' : 'Set key for comment recaps';
@@ -465,7 +470,7 @@
             try {
               const summary = answer(JSON.parse(body));
               return summary ? settle(resolve, {text:summary, count}) : fail('Not enough useful substance in the loaded comments.', 'ungrounded');
-            } catch { return fail('Gemini returned an unreadable response.'); }
+            } catch { return fail('Gemini returned an unreadable response.', 'invalid'); }
           },
           onerror: () => settle(reject, error('Could not reach Gemini for this video.', 'unavailable')),
           ontimeout: () => settle(reject, error('Gemini timed out on this video.', 'timeout')),
@@ -478,51 +483,62 @@
       } catch { settle(reject, error('The userscript manager could not start the request.', 'pause')); }
     });
   }
-  function askBackup(key, prompt, count) {
+  function askBackup(key, prompt, count, model) {
     return new Promise((resolve,reject) => {
       let finished = false, timer;
       function finish(fn,value) { if (!finished) { finished = true; clearTimeout(timer); fn(value); } }
-      function failed(message, delay = 0) {
-        if (delay && !finished) backupBlockedUntil = Math.max(backupBlockedUntil, Date.now() + delay);
-        finish(reject,error(message,'backup'));
+      function failed(message, delay = 0, global = false, kind = 'backup') {
+        if (delay && !finished) {
+          const until = Date.now() + delay;
+          if (global) backupBlockedUntil = Math.max(backupBlockedUntil, until);
+          else modelBlockedUntil.set(model.id,until);
+        }
+        finish(reject,error(message,global ? 'backup-global' : kind));
       }
+      const label = model.label;
       try {
         const req = GM_xmlhttpRequest({
           method:'POST',url:BACKUP_API,anonymous:true,redirect:'error',timeout:REQUEST_MS,
           headers:{'Content-Type':'application/json',Authorization:'Bearer ' + key},
           data:JSON.stringify({
-            model:BACKUP_MODEL,store:false,max_tokens:800,
+            model:model.id,store:false,max_tokens:800,
             provider:{allow_fallbacks:false,max_price:{prompt:0,completion:0,request:0}},
             messages:[{role:'system',content:'Return only JSON: {"grounded":true,"summary":"..."} or {"grounded":false,"summary":""}.'},
                       {role:'user',content:prompt}]
           }),
           onload(res) {
-            if (res.finalUrl && res.finalUrl !== BACKUP_API) return failed('Unexpected Qwen backup response.',60000);
-            if (res.status === 401 || res.status === 403) return failed('Qwen backup key was rejected. Check it in the userscript menu.',3600000);
-            if (res.status === 429) return failed('Qwen free backup is rate-limited. No paid model was used.',300000);
-            if (res.status < 200 || res.status >= 300) return failed('Qwen free backup is unavailable. No paid model was used.',60000);
+            if (res.finalUrl && res.finalUrl !== BACKUP_API) return failed('Unexpected backup endpoint response.',60000,true);
+            if (res.status === 401 || res.status === 403) return failed('OpenRouter key was rejected. Check it in the userscript menu.',3600000,true);
+            if (res.status === 402) return failed('OpenRouter declined the request. No paid model was requested.',3600000,true);
+            if (res.status === 429) {
+              let message = '';
+              try { message = JSON.parse(res.responseText || '')?.error?.message || ''; } catch {}
+              const shared = /per.?day|daily|account|credits|key limit/i.test(message);
+              return failed(label + ' free backup is rate-limited.',300000,shared);
+            }
+            if (res.status < 200 || res.status >= 300) return failed(label + ' free backup is unavailable.',60000);
             let value, summary;
             try {
               const outer = JSON.parse(res.responseText || '');
               if (outer.usage?.cost != null && Number(outer.usage.cost) !== 0)
-                return failed('Backup reported a nonzero cost. Disable the key and check OpenRouter.',3600000);
+                return failed('Backup reported a nonzero cost. Disable the key and check OpenRouter.',3600000,true);
               const choice = outer.choices?.[0];
-              if (choice?.finish_reason !== 'stop') return failed('Qwen backup did not finish this recap.');
+              if (choice?.finish_reason !== 'stop') return failed(label + ' did not finish this recap.');
               value = JSON.parse(choice.message.content);
               summary = value?.grounded === true ? paragraph(value.summary) : '';
-            } catch { return failed('Qwen backup returned an unreadable recap.'); }
-            return summary ? finish(resolve,{text:summary,count,provider:'qwen'})
-              : failed('Not enough useful substance in the loaded comments.');
+            } catch { return failed(label + ' returned an unreadable recap.'); }
+            return summary ? finish(resolve,{text:summary,count,provider:model.cache})
+              : failed('Not enough useful substance in the loaded comments.',0,false,'ungrounded');
           },
-          onerror:() => failed('Could not reach Qwen free backup.',60000),
-          ontimeout:() => failed('Qwen free backup timed out.',60000),
-          onabort:() => failed('Qwen free backup request was interrupted.')
+          onerror:() => failed('Could not reach OpenRouter.',60000,true),
+          ontimeout:() => failed(label + ' free backup timed out.',60000),
+          onabort:() => failed(label + ' free backup request was interrupted.')
         });
         if (!finished) timer = setTimeout(() => {
-          failed('Qwen free backup timed out.',60000);
+          failed(label + ' free backup timed out.',60000);
           try { req?.abort?.(); } catch {}
         },REQUEST_MS+1000);
-      } catch { failed('Could not start the Qwen free backup.',60000); }
+      } catch { failed('Could not start the OpenRouter request.',60000,true); }
     });
   }
 
@@ -535,13 +551,26 @@
     const prompt = recapPrompt(comments), today = dayFormat.format(new Date());
     const backup = async () => {
       const k = getBackupKey();
-      if (!current()) throw error('Comment recap canceled for this page.','canceled');
-      if (!k || backupBlockedUntil > Date.now()) throw error('Qwen free backup unavailable or cooling down.','backup');
-      const value = await askBackup(k,prompt,comments.length);
-      if (!current() || k !== getBackupKey()) throw error('Comment recap canceled for this page.','canceled');
-      return value;
+      const active = () => current() && k === getBackupKey();
+      if (!active()) throw error('Comment recap canceled for this page.','canceled');
+      if (!k || backupBlockedUntil > Date.now()) throw error('Free backups are cooling down. No paid model was requested.','backup');
+      let last;
+      for (const model of FREE_BACKUPS) {
+        if (!active()) throw error('Comment recap canceled for this page.','canceled');
+        if (model.cache === 'gemma' && GM_getValue(CHAIN_CONSENT,false) !== true) break;
+        if ((modelBlockedUntil.get(model.id) || 0) > Date.now()) continue;
+        try {
+          const value = await askBackup(k,prompt,comments.length,model);
+          if (!active()) throw error('Comment recap canceled for this page.','canceled');
+          return value;
+        } catch (err) {
+          if (['canceled','backup-global','ungrounded'].includes(err?.kind)) throw err;
+          last = err;
+        }
+      }
+      throw last || error('Free backup models are temporarily cooling down.','backup');
     };
-    if (geminiQuotaDay === today && getBackupKey()) return backup();
+    if ((geminiQuotaDay === today || geminiRetryAfter > Date.now()) && getBackupKey()) return backup();
     try {
       return await askGemini(key,prompt,comments.length);
     } catch (err) {
@@ -551,8 +580,12 @@
         if (getBackupKey()) return backup();
         throw error(err.message,'pause');
       }
-      if (['unavailable','timeout'].includes(err?.kind)) {
-        if (recoveryItem && getBackupKey()) return backup();
+      if (err?.kind === 'rate' && getBackupKey()) {
+        geminiRetryAfter = Math.max(geminiRetryAfter,Date.now()+err.delay);
+        return backup();
+      }
+      if (['unavailable','timeout','invalid'].includes(err?.kind)) {
+        if (getBackupKey()) return backup();
         throw {...err,comments};
       }
       throw err;
@@ -830,20 +863,25 @@
     if (scanTimer) return;
     scanTimer = setTimeout(() => { scanTimer = undefined; scan(); }, 160);
   }
-  GM_registerMenuCommand('Enable Qwen free backup / set OpenRouter key', () => {
-    if (!window.confirm('Send the already-cleaned public comments to OpenRouter and its Qwen provider only when Gemini cannot serve the recap? The backup only requests the designated free model.')) return;
-    const k = window.prompt('Paste an OpenRouter key for Qwen free backup. It stays in this userscript manager.', '');
+  GM_registerMenuCommand('Enable free model backups / set OpenRouter key', () => {
+    if (!window.confirm('Send the already-cleaned public comments to OpenRouter’s Qwen or Gemma provider only if Gemini cannot serve the recap? No paid models will be requested.')) return;
+    const k = getBackupKey() || window.prompt('Paste an OpenRouter key for the free backups. It stays in this userscript manager.', '');
     if (k == null || !/^sk-or-[a-zA-Z0-9_-]{12,180}$/.test(k.trim())) return;
     GM_setValue(BACKUP_KEY,k.trim());
+    GM_setValue(CHAIN_CONSENT,true);
     backupBlockedUntil = 0;
+    modelBlockedUntil.clear();
     if (pause.startsWith('Gemini daily quota')) pause = '';
+    clearCooldown();
+    resetPending();
     errors.clear();
     resumeWave = true;
     refresh();
     scheduleAuto();
   });
-  GM_registerMenuCommand('Disable Qwen backup and forget OpenRouter key', () => {
+  GM_registerMenuCommand('Disable model backups and forget OpenRouter key', () => {
     GM_deleteValue(BACKUP_KEY);
+    GM_deleteValue(CHAIN_CONSENT);
     refresh();
   });
   GM_registerMenuCommand('Set Gemini API key', () => {
