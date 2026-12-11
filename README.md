@@ -6,6 +6,8 @@ Version 0.3 replaces video previews with a short **Comment recap** under support
 
 Your existing Gemini key stays saved. Choose **Enable comment recaps** once because the inputs changed. After enabling, the script sends sampled public comment text, without author metadata, to your existing Gemini project. Nothing enables billing. Use a Free tier key to avoid charges. The script limits itself to three concurrent jobs and eight ordinary starts per 61 seconds per tab. Recaps are cached for up to a day; old video previews are never reused. Hadzy is not needed.
 
+**Mobile feed:** On regular mobile video cards with a horizontal title/author row, the recap renders below that row at the card’s full width. Plain one-line recaps may be broken into readable paragraphs without shortening the saved text. A thin batch does not show a warning; **Scan more comments** appears only if the first batch supplied a verified next batch. It never pages automatically.
+
 **Watch page:** The recap also appears just below the player on regular YouTube video pages, above the comments. Opening a video with a saved recap reuses it without another model request. A missing recap uses the same public-comments and free-tier rules, only for the video you opened. The watch-page **Recap detail** menu (also in Violentmonkey’s script menu) offers **Short** (default), **Balanced**, and **Detailed**. Each setting has its own cache. This is for YouTube in a browser, not the native phone app.
 
 **Mobile comment loading:** When mobile watch HTML omits the comment list, the script may make one anonymous same-site setup request for the verified public video before reading the first batch. This does not load extra comment batches.

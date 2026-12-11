@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.20
+// @version      0.3.21
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,7 +47,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.20';
+  const SCRIPT_VERSION = '0.3.21';
   const DETAIL = PREFIX + 'detail-level-v1';
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
   const LEVELS = {
@@ -343,7 +343,7 @@
       if (next) tokens.add(next);
     }
     const rows = [];
-    let disabled = false, wrongSort = false;
+    let disabled = false, wrongSort = false, sawCommentText = false;
     for (const items of additional ? confirmed : chunks) for (const item of items) {
       const thread = item.commentThreadRenderer;
       if (additional && !thread && !item.commentsHeaderRenderer && !item.messageRenderer) continue;
@@ -351,6 +351,7 @@
       const view = thread?.commentViewModel?.commentViewModel || thread?.commentViewModel || item.commentViewModel;
       const payload = entities.get(view?.commentKey) || entities.get(view?.commentId);
       const raw = old?.contentText || view?.contentText || payload?.properties?.content;
+      if (commentText(raw).trim()) sawCommentText = true;
       const message = normalizeComment(raw);
       if (message && /\p{L}|\p{N}/u.test(message))
         rows.push({id:old?.commentId || view?.commentId || payload?.properties?.commentId || message, text:message});
@@ -360,7 +361,7 @@
       if (top && top.selected === false) wrongSort = true;
       if (item.messageRenderer && /(?:comments (?:are |have been )?(?:turned off|disabled)|no comments)/i.test(commentText(item.messageRenderer.text))) disabled = true;
     }
-    return {rows, wrongSort, disabled, next:tokens.size === 1 ? [...tokens][0] : ''};
+    return {rows, wrongSort, disabled, sawCommentText, next:tokens.size === 1 ? [...tokens][0] : ''};
   }
   function visibleClientVersion(clientName) {
     const expected = location.hostname === 'm.youtube.com' ? 'MWEB' : 'WEB';
@@ -467,7 +468,7 @@
       }
     };
     sample(first.rows, COMMENT_SAMPLE, COMMENT_BYTES);
-    if (!rows.size) throw error('No public comments could be loaded.');
+    if (!rows.size && !first.sawCommentText) throw error('No public comments could be loaded.');
     // Remember only an explicit version from a verified public-video response.
     if (explicitVersion) {
       const record = {version:clientVersion,at:Date.now()};
@@ -476,10 +477,15 @@
     }
     if (remember && !deeper && current()) {
       recentFirstBatches.delete(id);
-      recentFirstBatches.set(id,{token,clientKey,first:{...first,rows:first.rows.slice(0,DEEP_SAMPLE)},at:Date.now()});
+      const canScan = Boolean(first.next && first.next !== token) ||
+        first.rows.some(r => !rows.has(r.id) && !texts.has(r.text));
+      recentFirstBatches.set(id,{token,clientKey,first:{...first,rows:first.rows.slice(0,DEEP_SAMPLE)},canScan,at:Date.now()});
       if (recentFirstBatches.size > 32) recentFirstBatches.delete(recentFirstBatches.keys().next().value);
     }
-    if (!deeper) return [...rows.values()];
+    if (!deeper) {
+      if (!rows.size) throw error(THIN_COMMENTS,'ungrounded');
+      return [...rows.values()];
+    }
     const baseline = rows.size;
     // Keep the first recap's input out of the model's next request. A batch
     // containing more than 20 rows can supply overflow before we page once.
@@ -516,6 +522,32 @@
     const lines = [...new Set(input.split(/\r?\n/u).map(line => paragraph(line).replace(/^•\s*/u,'').trim()).filter(Boolean))];
     return lines.length > 1 ? lines.map(line => '• ' + line).join('\n') : (lines[0] || '');
   }
+  function mobileRecapText(summary) {
+    if (summary.length < 180 || summary.includes('\n') || typeof Intl.Segmenter !== 'function') return summary;
+    let sentences;
+    try {
+      const segmenter = new Intl.Segmenter(navigator.language || 'en',{granularity:'sentence'});
+      sentences = [...segmenter.segment(summary)].map(x => x.segment.trim()).filter(Boolean);
+    } catch { return summary; }
+    if (sentences.length < 2) return summary;
+    const blocks = [];
+    for (const sentence of sentences) {
+      if (blocks.length && (blocks.at(-1).length < 85 || blocks.length === 4))
+        blocks[blocks.length - 1] += ' ' + sentence;
+      else blocks.push(sentence);
+    }
+    return blocks.join('\n\n');
+  }
+  // Narrow whole-response matches only. Do not suppress a recap that actually
+  // quotes these words alongside other takeaways.
+  function thinRecapText(text) {
+    return /^(?:no concrete takeaways(?: in (?:the )?(?:first batch|next comments|comments))?|not enough(?: useful| substantive)?(?: comments| information| content)? to recap|nothing to recap)[.!?。]*$/iu.test(text?.trim() || '');
+  }
+  function canScanMore(id) {
+    const batch = recentFirstBatches.get(id);
+    return Boolean(batch?.canScan && batch.clientKey.startsWith(location.origin + '|') &&
+      Date.now() - batch.at < 5 * 60000);
+  }
   function answer(data) {
     if (!data || data.status !== 'completed') throw new Error('Gemini response did not complete');
     const parts = Array.isArray(data.steps)
@@ -528,7 +560,7 @@
     if (!result.grounded) return '';
     const summary = takeawayText(result.summary);
     if (!summary) throw new Error('Gemini response has an empty grounded recap');
-    return summary;
+    return thinRecapText(summary) ? '' : summary;
   }
   function getKey() {
     const value = GM_getValue(KEY, '');
@@ -588,17 +620,20 @@
       const expanded = view.expanded ? cache(id, DEEP_CACHE) : null;
       const cached = cache(id);
       if (!liveView(view)) { view.box.hidden = true; continue; }
-      const summary = cached ? takeawayText(cached.text) : '';
+      const savedSummary = cached ? takeawayText(cached.text) : '';
+      const oldThin = thinRecapText(savedSummary);
+      const summary = oldThin ? '' : savedSummary;
       const enabled = autoEnabled(), key = getKey();
       const setup = !summary && view === first && (!enabled || !key);
-      view.body.textContent = summary;
+      view.body.textContent = view.mobileFeed ? mobileRecapText(summary) : summary;
       view.body.hidden = !summary;
       view.label.textContent = summary ? recapLabel('Comment recap',cached) : '';
       view.label.hidden = !summary;
-      const extraText = expanded ? takeawayText(expanded.text) : '';
+      const savedExtra = expanded ? takeawayText(expanded.text) : '';
+      const extraText = thinRecapText(savedExtra) ? '' : savedExtra;
       view.deepSection.hidden = !extraText;
       view.deepLabel.textContent = extraText ? recapLabel('Next comments',expanded) : '';
-      view.deepBody.textContent = extraText;
+      view.deepBody.textContent = view.mobileFeed ? mobileRecapText(extraText) : extraText;
       view.deepButton.setAttribute('aria-expanded', String(!!extraText));
       if (view.detailSelect) view.detailSelect.value = detailLevel();
       if (view.modelButton) {
@@ -618,16 +653,18 @@
       view.button.disabled = Boolean(manualFirstQueued || (firstRetry && (pause || inFlight.has(id))));
       view.button.textContent = manualFirstQueued ? 'Queued' : firstRetry ? 'Retry recap' :
         key ? 'Enable comment recaps' : 'Set key for comment recaps';
-      const error = enabled && key && !summary ? errors.get(id) : '';
+      const error = enabled && key && !summary ? errors.get(id) || (oldThin ? THIN_COMMENTS : '') : '';
+      const thin = error === THIN_COMMENTS;
+      const scanMore = thin && !view.watch && !view.scanExhausted && canScanMore(id);
       const showPause = enabled && key && pause && (view === first || firstRetry || manualFirstQueued || deepQueued || deepRetry);
       view.note.textContent = showPause || (summary || firstJob ? '' :
-        inFlight.has(id) && !view.deepBusy ? 'Reading top comments…' : error || '');
+        inFlight.has(id) && !view.deepBusy ? 'Reading top comments…' : thin && !view.watch ? '' : error || '');
       if (view.deepButton) {
-        const thin = error === THIN_COMMENTS;
-        view.deepButton.hidden = (!summary && !thin && !deepQueued && !deepRetry && !view.deepBusy) || !enabled || !key;
+        view.deepButton.hidden = (!summary && !extraText && !(view.watch && thin) && !scanMore &&
+          !deepQueued && !deepRetry && !view.deepBusy) || !enabled || !key;
         view.deepButton.disabled = Boolean(inFlight.has(id) || deepQueued || (deepRetry && pause));
         view.deepButton.textContent = expanded ? 'Hide next recap' : deepQueued ? 'Queued' :
-          view.deepBusy ? 'Recapping…' : deepRetry ? 'Retry more comments' : 'Recap more comments';
+          view.deepBusy ? 'Recapping…' : deepRetry ? 'Retry more comments' : scanMore ? 'Scan more comments' : 'Recap more comments';
         if (!deepQueued && !view.deepBusy && view.deepNote) view.note.textContent = view.deepNote;
       }
       view.note.hidden = !view.note.textContent;
@@ -859,6 +896,7 @@
                 return failed(label + ' returned an unreadable recap.',30000);
               summary = value.grounded ? takeawayText(value.summary) : '';
               if (value.grounded && !summary) return failed(label + ' returned an empty recap.',30000);
+              if (thinRecapText(summary)) summary = '';
             } catch { return failed(label + ' returned an unreadable recap.',30000); }
             return summary ? finish(resolve,{text:summary,count,provider:model.cache})
               : failed(THIN_COMMENTS,0,false,'ungrounded');
@@ -1123,6 +1161,7 @@
       if (current() && err?.kind === 'provider-wait') {
         enqueueProviderRetry(view,page,err,previous,true);
       } else if (current() && err?.kind !== 'canceled') {
+        if (['no-more','duplicates'].includes(err?.kind)) view.scanExhausted = true;
         view.deepNote = err?.kind === 'ungrounded' ? 'No concrete takeaways in the next comments.' :
           err?.message || 'Could not load a deeper recap.';
         if (err?.kind === 'rate' && !pause) cooldown(err.delay,page);
@@ -1257,7 +1296,10 @@
   function refreshDetail() {
     resetPending();
     errors.clear();
-    for (const view of seen.values()) view.deepNote = '';
+    for (const view of seen.values()) {
+      view.deepNote = '';
+      view.scanExhausted = false;
+    }
     if (canAuto()) { resumeWave = true; scheduleAuto(); }
     refresh();
   }
@@ -1266,8 +1308,18 @@
     GM_setValue(DETAIL,level);
     refreshDetail();
   }
+  function mobileFeedRecapRow(card, parent) {
+    if (location.hostname !== 'm.youtube.com') return null;
+    const row = parent.closest('.media-item-details'), item = row?.parentElement;
+    // The native details row lays out its avatar and metadata horizontally.
+    // Place the recap after it, not inside it as another flex column.
+    return item?.matches('ytm-media-item') && card.contains(item) &&
+      !item.closest('a[href],button,[role="button"]') ? row : null;
+  }
   function mount(card, id, parent, short, title, watch = false) {
-    const box = node('section', watch ? 'yat-box yat-watch' : short ? 'yat-box yat-short' : 'yat-box');
+    const mobileRow = !watch && !short ? mobileFeedRecapRow(card,parent) : null;
+    const box = node('section', watch ? 'yat-box yat-watch' : short ? 'yat-box yat-short' :
+      mobileRow ? 'yat-box yat-mobile-feed' : 'yat-box');
     box.setAttribute('aria-label', 'YouTube comment recap');
     box.setAttribute('data-yat-version',SCRIPT_VERSION);
     const label = node('span', 'yat-label'), body = node('p', 'yat-paragraph'), button = node('button', 'yat-button','TL;DR'), note = node('span', 'yat-note');
@@ -1306,7 +1358,7 @@
       event.stopPropagation();
       if (event.isTrusted) toggleRecapModel();
     });
-    const view = { id, card, box, label, body, button, deepButton, deepSection, deepLabel, deepBody, note, short, title, watch, detailSelect, modelButton, expanded:openExtra.has(id) };
+    const view = { id, card, box, label, body, button, deepButton, deepSection, deepLabel, deepBody, note, short, title, watch, mobileFeed:Boolean(mobileRow), detailSelect, modelButton, expanded:openExtra.has(id) };
     deepButton.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
@@ -1322,7 +1374,9 @@
     }
     record.views.add(view);
     seen.set(card, view);
-    if (watch) parent.prepend(box); else parent.append(box);
+    if (watch) parent.prepend(box);
+    else if (mobileRow) mobileRow.after(box);
+    else parent.append(box);
     if (short && location.hostname === 'm.youtube.com') fitMobileShort(card, parent);
     status(id);
   }
@@ -1457,7 +1511,10 @@
     '.yat-short{font-size:12px;position:static}.yat-short .yat-paragraph{display:block}',
     'html[dark] .yat-box,html[dark-theme] .yat-box{color:#f1f3f4}',
     'html[dark] .yat-box:has(.yat-paragraph:not([hidden])),html[dark-theme] .yat-box:has(.yat-paragraph:not([hidden])){background:#262930}',
-    'html[dark] .yat-button,html[dark-theme] .yat-button{color:#f1f3f4;background:#262930;border-color:#8b929d}'
+    'html[dark] .yat-button,html[dark-theme] .yat-button{color:#f1f3f4;background:#262930;border-color:#8b929d}',
+    '.yat-box.yat-mobile-feed{display:flow-root;inline-size:auto;margin:6px 12px 8px}',
+    'html .yat-box.yat-mobile-feed:has(.yat-paragraph:not([hidden])){background:transparent;border-radius:0;border-block-start:1px solid #80868b55;padding:6px 0 0}',
+    '.yat-mobile-feed .yat-paragraph{clear:both;line-height:1.38}'
   ].join(''));
   document.head.append(css);
   new MutationObserver(records => {

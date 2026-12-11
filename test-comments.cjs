@@ -36,7 +36,7 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
 const main=source.slice(0,source.indexOf('  function canAuto(')) +
-  source.slice(source.indexOf('  function mount('),source.indexOf('  function dispose(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,mount,enqueueProviderRetry,DETAIL,DEEP_CACHE,inFlight,pending,retryable,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} function isLoaded() {return true;} function withinShortShelf() {return true;} function nearViewport() {return true;} })();';
+  source.slice(source.indexOf('  function mobileFeedRecapRow('),source.indexOf('  function dispose(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,mobileRecapText,mobileFeedRecapRow,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,mount,enqueueProviderRetry,DETAIL,DEEP_CACHE,inFlight,pending,retryable,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} function isLoaded() {return true;} function withinShortShelf() {return true;} function nearViewport() {return true;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
 let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null, homeConfig='';
 const payloads=[]; let plan=[], quickWatchdogs=false, watchdogAborts=0;
@@ -75,6 +75,8 @@ const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeo
     assert.ok(match,'must never follow a reply, unrelated token, or third page: '+body.continuation);
     const [,id,kind]=match;
     const more=kind==='more';
+    if(pageCase==='malformed-comments')return {ok:true,json:async()=>({unexpected:true})};
+    if(pageCase==='comments-transport')return {ok:false};
     const target=more && pageCase==='reply-page' ? 'comments-section-replies' : 'comments-section';
     const first=reply({id,n:more?(pageCase==='duplicates'?0:pageCase==='full-next'?20:18):0,target,
       next:more?id+'-third':pageCase==='no-next'?null:pageCase==='same-token'?id+'-initial':id+'-more',
@@ -83,6 +85,16 @@ const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeo
       // A reply continuation and another video's recommendation cursor are not eligible.
       first.onResponseReceivedEndpoints.push({appendContinuationItemsAction:{targetId:'comments-section-replies',
         continuationItems:[{commentThreadRenderer:{}},cont('reply-wrong')]}});
+    }
+    if (!more && pageCase==='emoji-only') {
+      for(const action of first.onResponseReceivedEndpoints) {
+        for(const item of action.appendContinuationItemsAction?.continuationItems||[]) {
+          const row=item.commentThreadRenderer?.comment?.commentRenderer;
+          if(row) row.contentText={simpleText:'🔥'};
+        }
+      }
+      for(const mutation of first.frameworkUpdates.entityBatchUpdate.mutations)
+        mutation.payload.commentEntityPayload.properties.content={content:'🔥'};
     }
     const notify=!more&&onFirst;
     return {ok:true,json:async()=>{if(notify) notify();return first;}};
@@ -310,15 +322,21 @@ const f=box.testAPI;
   assert.equal(sent.length,0,'toggling uses the cache');
   assert.equal(payloads.length,modelStart+1);
   f.listeners.delete(old);
-  const thin = {...ui, id:modern, box:{isConnected:true}, body:{},label:{},button:{},deepButton:{setAttribute(){}},deepSection:{},deepLabel:{},deepBody:{},note:{},expanded:false};
+  const thin = {...ui, id:modern, scanExhausted:false, box:{isConnected:true}, body:{},label:{},button:{},deepButton:{setAttribute(){}},deepSection:{},deepLabel:{},deepBody:{},note:{},expanded:false};
   chosen.href='https://m.youtube.com/watch?v='+modern;
   f.listeners.set(modern,{views:new Set([thin])});
   plan=[[200,{status:'completed',output_text:'{"grounded":false,"summary":""}'}]];
   sent=[];
   await f.run(thin,'fake-key');
   assert.equal(sent.length,2,'thin results do not trigger an automatic extra batch');
-  assert.equal(thin.note.textContent,'No concrete takeaways in the first batch.');
-  assert.equal(thin.deepButton.hidden,false,'the user can go deeper even without a successful quick recap');
+  assert.equal(thin.note.textContent,'');
+  assert.equal(thin.deepButton.hidden,false,'the user can go deeper when the already-read list proves a next batch');
+  assert.equal(thin.deepButton.textContent,'Scan more comments');
+  const verifiedFirst=f.recentFirstBatches.get(modern);
+  f.recentFirstBatches.set(modern,{...verifiedFirst,at:Date.now()-6*60000});
+  f.status(modern,null);
+  assert.equal(thin.deepButton.hidden,true,'a stale continuation is not shown as an available scan');
+  f.recentFirstBatches.set(modern,verifiedFirst);
   sent=[];
   await f.runDeeper(thin);
   assert.equal(sent.length,2,'manual click reuses the verified first batch and fetches one extra page');
@@ -326,8 +344,45 @@ const f=box.testAPI;
   assert.equal(thin.body.hidden,true);
   assert.equal(thin.deepButton.textContent,'Hide next recap');
   await f.runDeeper(thin);
-  assert.equal(thin.note.textContent,'No concrete takeaways in the first batch.');
+  assert.equal(thin.note.textContent,'');
+  f.recentFirstBatches.delete(modern);
+  for(const key of g.keys()) if(key.startsWith(f.DEEP_CACHE)&&key.endsWith(modern)) g.delete(key);
+  pageCase='no-next';
+  plan=[[200,{status:'completed',output_text:'{"grounded":true,"summary":"Not enough to recap."}'}]];
+  sent=[];
+  await f.run(thin,'fake-key');
+  assert.equal(sent.length,2,'an exact sentinel does not trigger automatic continuation');
+  assert.equal(thin.note.hidden,true,'a grounded=true sentinel is still quiet');
+  assert.equal(thin.deepButton.hidden,true,'a reply cursor is not proof of a next top-level batch');
+  assert.equal(thin.box.hidden,true);
+  const legacyCache='youtube-ask-tldr:comments-v5:'+modern;
+  g.set(legacyCache,{id:modern,text:'No concrete takeaways in the first batch.',count:20,at:Date.now()});
+  f.status(modern,null);
+  assert.equal(thin.body.hidden,true,'suppress an old saved sentinel without treating it as recap copy');
+  assert.equal(thin.box.hidden,true,'do not show a scan option for an old cache without a verified page');
+  assert.equal(f.cache(modern).count,20,'legacy sentinel remains cached and is not re-run automatically');
+  g.delete(legacyCache);
+  for(const [scenario,expected] of [['malformed-comments',/No public comments could be loaded/],
+       ['comments-transport',/temporarily unavailable/]]) {
+    pageCase=scenario;
+    await f.run(thin,'fake-key');
+    assert.match(thin.note.textContent,expected,'transport and malformed comment responses remain distinct and visible');
+    assert.equal(thin.deepButton.hidden,true);
+  }
+  pageCase='emoji-only';
+  f.recentFirstBatches.delete(modern);
+  const pBeforeEmoji=payloads.length;
+  sent=[];
+  await f.run(thin,'fake-key');
+  assert.equal(payloads.length,pBeforeEmoji,'a verified emoji-only first batch needs no model call');
+  assert.equal(sent.length,2);
+  assert.equal(thin.note.hidden,true);
+  assert.equal(thin.deepButton.textContent,'Scan more comments');
+  assert.equal(thin.deepButton.hidden,false);
+  assert.equal((await f.fetchPublicComments(modern,true)).length,20,'manual additional scan works after an emoji-only first batch');
+  pageCase='normal';
   f.listeners.delete(modern);
+  console.log('PASS: quiet feed sentinel and emoji-only cases, proven scan affordance, legacy cache, and genuine errors.');
   const many = {...thin,id:mix,body:{},label:{},button:{},deepButton:{setAttribute(){}},deepSection:{},deepLabel:{},deepBody:{},note:{},expanded:false};
   chosen.href='https://m.youtube.com/watch?v='+mix;
   g.set('youtube-ask-tldr:comments-v5:'+mix,{id:mix,text:'First batch',count:20,at:Date.now()});
@@ -504,15 +559,42 @@ const f=box.testAPI;
   console.log('PASS: settled watchdog, malformed and unfinished responses, bounded no-key waits, earliest recovery, and Go deeper sample reuse.');
 
   // Mount the actual card controls, including the trusted click callbacks.
-  function el(tag){
-    return {tag,children:[],handlers:{},isConnected:true,style:{},
+  function el(tag,cls=''){
+    return {tag,className:cls,children:[],handlers:{},isConnected:true,style:{},
       append(...xs){for(const x of xs){x.parentElement=this;this.children.push(x);}},
+      after(x){const p=this.parentElement;x.parentElement=p;p.children.splice(p.children.indexOf(this)+1,0,x);},
+      matches(s){return s===this.tag || s==='.'+this.className;},
+      closest(s){return this.matches(s)?this:this.parentElement?.closest(s)||null;},
+      contains(n){return n===this||this.children.some(c=>c.contains(n));},
       addEventListener(type,fn){this.handlers[type]=fn;},setAttribute(k,v){this[k]=v;}};
   }
   box.document.createElement=el;
   box.GM_addValueChangeListener=()=>0;
   const parent=el('div');
+  const outer=el('ytm-rich-item-renderer'), item=el('ytm-media-item'), nativeRow=el('div','media-item-details'),
+    channel=el('div','media-channel'), info=el('div','media-item-info');
+  outer.querySelector=card.querySelector;
+  outer.querySelectorAll=card.querySelectorAll;
+  outer.append(item);item.append(el('div','thumb'),nativeRow);nativeRow.append(channel,info);
+  assert.equal(f.mobileFeedRecapRow(outer,info),nativeRow);
+  const altHost=box.location; box.location=new URL('https://www.youtube.com/feed/subscriptions');
+  assert.equal(f.mobileFeedRecapRow(outer,info),null,'desktop renderers keep their original mounting');
+  box.location=altHost;
+  assert.equal(f.mobileFeedRecapRow(el('ytm-media-item'),info),null,'unrelated media rows are not used');
+  const sample='This is a complete sentence about how the recap fits under the full title instead of narrowing it into a tiny column. The next sentence includes useful details that can stay readable as its own short paragraph without deleting anything.';
+  assert.equal(f.mobileRecapText(sample).replaceAll('\n\n',' '),sample);
+  assert.match(f.mobileRecapText(sample),/\n\n/);
+  const bullets='• '+sample+'\n• Already formatted.';
+  assert.equal(f.mobileRecapText(bullets),bullets,'existing bullet breaks survive');
+  f.listeners.delete(old);f.mount(outer,old,info,false,'');
+  const own=[...f.listeners.get(old).views][0];
+  assert.ok(own.box.className.includes('yat-mobile-feed'));
+  assert.equal(own.box.parentElement,item);
+  assert.deepEqual(item.children.map(x=>x.className),['thumb','media-item-details','yat-box yat-mobile-feed']);
+  assert.deepEqual(nativeRow.children,[channel,info],'native flex row gets zero new flex children');
   f.listeners.delete(old);
+  console.log('PASS: regular mobile recap gets a full-width sibling row without changing native title or existing bullet breaks.');
+  
   f.mount(card,old,parent,false,'');
   const mounted=[...f.listeners.get(old).views][0];
   for(const key of g.keys()) if(key.startsWith(f.DEEP_CACHE)&&key.endsWith(old)) g.delete(key);
