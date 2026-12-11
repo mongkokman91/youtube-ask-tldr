@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.17
+// @version      0.3.18
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,7 +47,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.17';
+  const SCRIPT_VERSION = '0.3.18';
   const DETAIL = PREFIX + 'detail-level-v1';
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
   const LEVELS = {
@@ -517,14 +517,18 @@
     return lines.length > 1 ? lines.map(line => '• ' + line).join('\n') : (lines[0] || '');
   }
   function answer(data) {
-    if (!data || data.status !== 'completed') return '';
+    if (!data || data.status !== 'completed') throw new Error('Gemini response did not complete');
     const parts = Array.isArray(data.steps)
       ? data.steps.filter(x => x && x.type === 'model_output').flatMap(x => Array.isArray(x.content) ? x.content : [])
       : (Array.isArray(data.outputs) ? data.outputs : []);
     const raw = (typeof data.output_text === 'string' && data.output_text.trim()) || parts.filter(x => x && x.type === 'text' && typeof x.text === 'string').map(x => x.text).join(' ');
-    let result;
-    try { result = JSON.parse(raw); } catch { return ''; }
-    return result?.grounded === true ? takeawayText(result.summary) : '';
+    const result = JSON.parse(raw);
+    if (typeof result?.grounded !== 'boolean' || typeof result.summary !== 'string')
+      throw new Error('Gemini response lacks the recap fields');
+    if (!result.grounded) return '';
+    const summary = takeawayText(result.summary);
+    if (!summary) throw new Error('Gemini response has an empty grounded recap');
+    return summary;
   }
   function getKey() {
     const value = GM_getValue(KEY, '');
@@ -752,8 +756,9 @@
     return Math.max(now, backupBlockedUntil, earliestModel);
   }
   function providerWait(comments, backupAt, now = Date.now()) {
+    const hydrogenAt = forceFlashLite() ? Infinity : hydrogenAvailableAt(now);
     return {kind:'provider-wait', comments, readyAt:Math.max(now + 1500,
-      Math.min(backupAt,geminiAvailableAt(now))),
+      Math.min(backupAt,geminiAvailableAt(now),hydrogenAt)),
       message:'Free recap services are busy. Retrying automatically.'};
   }
   const pendingKey = (id, deeper = false) => deeper ? 'next:' + id : id;
@@ -819,7 +824,10 @@
               const choice = outer.choices?.[0];
               if (choice?.finish_reason !== 'stop') return failed(label + ' did not finish this recap.',30000);
               value = JSON.parse(choice.message.content);
-              summary = value?.grounded === true ? takeawayText(value.summary) : '';
+              if (typeof value?.grounded !== 'boolean' || typeof value.summary !== 'string')
+                return failed(label + ' returned an unreadable recap.',30000);
+              summary = value.grounded ? takeawayText(value.summary) : '';
+              if (value.grounded && !summary) return failed(label + ' returned an empty recap.',30000);
             } catch { return failed(label + ' returned an unreadable recap.',30000); }
             return summary ? finish(resolve,{text:summary,count,provider:model.cache})
               : failed(THIN_COMMENTS,0,false,'ungrounded');
@@ -840,11 +848,10 @@
     const current = () => level === detailLevel() && (!deeper || view.box?.isConnected) && liveView(view) && location.href === page && key === getKey() && autoEnabled() && !navigating;
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
     const backupKey = getBackupKey();
-    const today = dayFormat.format(new Date());
     const models = backupKey ? permittedBackups() : [];
     const now = Date.now();
-    if (backupKey && (forceFlashLite() || hydrogenAvailableAt(now) > now) && geminiAvailableAt(now) > now) {
-      if (backupStop) throw backupStop;
+    if ((forceFlashLite() || hydrogenAvailableAt(now) > now) && geminiAvailableAt(now) > now) {
+      if (backupKey && backupStop) throw backupStop;
       const available = backupAvailableAt(models,now);
       if (available > now) throw providerWait(recoveryItem?.comments,available,now);
     }
@@ -853,6 +860,7 @@
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
     const prompt = recapPrompt(comments,deeper,level);
     const backup = async () => {
+      if (!backupKey) throw providerWait(comments,Infinity);
       const k = backupKey;
       const active = () => current() && k === getBackupKey();
       if (!active()) throw error('Comment recap canceled for this page.','canceled');
@@ -897,27 +905,25 @@
       }
     }
     const fallbackTime = Date.now();
-    if (backupKey && geminiAvailableAt(fallbackTime) > fallbackTime) return backup();
+    if (geminiAvailableAt(fallbackTime) > fallbackTime) return backup();
     try {
       return await askGemini(key,prompt,comments.length);
     } catch (err) {
       if (!current()) throw error('Comment recap canceled for this page.','canceled');
+      // Wait for the earliest usable free route, even without an OpenRouter
+      // key. Both initial and deeper retries keep the same cleaned sample.
       if (err?.kind === 'daily') {
-        geminiQuotaDay = today;
-        if (backupKey) return backup();
-        throw error(err.message,'pause');
+        geminiQuotaDay = dayFormat.format(new Date());
+        return backup();
       }
-      if (backupKey && (err?.kind === 'rate' || (err?.kind === 'pause' && /\(429\)/.test(err.message)))) {
-        geminiRetryAfter = Math.max(geminiRetryAfter,Date.now()+(err.delay || 61000));
+      if (err?.status === 429) {
+        geminiRetryAfter = Math.max(geminiRetryAfter,Date.now() + Math.max(61000,err.delay || 0));
         return backup();
       }
       if (['unavailable','timeout','invalid'].includes(err?.kind) ||
-          (backupKey && err?.kind === 'pause' && /\(404\)/.test(err.message))) {
-        if (backupKey) {
-          geminiRetryAfter = Math.max(geminiRetryAfter,Date.now()+(/\(404\)/.test(err.message) ? 300000 : 30000));
-          return backup();
-        }
-        throw {...err,comments};
+          (err?.status === 404 && (backupKey || !forceFlashLite()))) {
+        geminiRetryAfter = Math.max(geminiRetryAfter,Date.now() + (err?.status === 404 ? 300000 : 30000));
+        return backup();
       }
       if (backupKey && err?.kind === 'ungrounded') {
         // A free backup can still extract useful details when Gemini declines.
@@ -1069,8 +1075,9 @@
       saveRecap(DEEP_CACHE,id,value,level);
       setExpanded(view,true);
     } catch (err) {
-      if (current() && err?.kind === 'provider-wait' && enqueueProviderRetry(view,page,err,previous,true)) {
-        view.deepNote = '';
+      if (current() && err?.kind === 'provider-wait') {
+        view.deepNote = enqueueProviderRetry(view,page,err,previous,true) ? '' :
+          'Free recap services are still busy. Use Recap more comments to try again later.';
       } else if (current() && err?.kind !== 'canceled') {
         view.deepNote = err?.kind === 'ungrounded' ? 'No concrete takeaways in the next comments.' :
           err?.message || 'Could not load a deeper recap.';
