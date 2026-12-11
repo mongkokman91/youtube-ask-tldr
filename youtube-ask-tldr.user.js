@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.19
+// @version      0.3.20
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,7 +47,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.19';
+  const SCRIPT_VERSION = '0.3.20';
   const DETAIL = PREFIX + 'detail-level-v1';
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
   const LEVELS = {
@@ -574,10 +574,14 @@
     }
     return fallback;
   }
+  const RECAP_WRITERS = Object.freeze({
+    hydrogen:'Gemini 4 Hydrogen', 'flash-lite':'Gemini 3.5 Flash-Lite',
+    qwen:'Qwen 3.8 27B (backup)', gemma:'Gemma 4 31B (backup)'
+  });
   function recapLabel(prefix, record) {
+    const writer = Object.hasOwn(RECAP_WRITERS,record.provider) ? RECAP_WRITERS[record.provider] : '';
     return prefix + ' · ' + record.count + ' top ' + (record.count === 1 ? 'comment' : 'comments') +
-      (record.provider === 'hydrogen' ? ' · Hydrogen' : record.provider === 'flash-lite' ? ' · Flash-Lite' :
-        record.provider === 'qwen' ? ' · Qwen backup' : record.provider === 'gemma' ? ' · Gemma backup' : '');
+      (writer ? ' · Written by ' + writer : '');
   }
   function status(id, first = firstUncachedView()) {
     for (const view of listeners.get(id)?.views || []) {
@@ -600,11 +604,11 @@
       if (view.modelButton) {
         const lite = forceFlashLite();
         view.modelButton.hidden = !summary && !extraText && !setup && !(view.watch && enabled && key);
-        view.modelButton.textContent = lite ? 'Model: Flash-Lite' : 'Model: Auto';
-        view.modelButton.title = lite ? 'Use Hydrogen first on new recaps. Saved recaps stay unchanged.' :
-          'Use Flash-Lite on new recaps. Auto tries Hydrogen first.';
-        view.modelButton.setAttribute('aria-label',lite ? 'Recap model: Flash-Lite. Switch to Auto' :
-          'Recap model: Auto, Hydrogen first. Switch to Flash-Lite');
+        view.modelButton.textContent = lite ? 'Flash-Lite only' : 'Hydrogen first';
+        view.modelButton.title = lite ? 'Switch future recaps to Hydrogen first, with free fallbacks. Saved recaps stay unchanged.' :
+          'Switch future recaps to Flash-Lite only, without other models. Saved recaps stay unchanged.';
+        view.modelButton.setAttribute('aria-label',lite ? 'Flash-Lite only for new recaps. Switch to Hydrogen first.' :
+          'Hydrogen first for new recaps. Switch to Flash-Lite only.');
       }
       const firstJob = pending.get(id), next = pendingKey(id,true);
       const firstRetry = !summary && enabled && key && retryable.has(id);
@@ -874,10 +878,11 @@
   async function request(view,key,page,recoveryItem=null,deeper=false,level=detailLevel()) {
     const current = () => level === detailLevel() && (!deeper || view.box?.isConnected) && liveView(view) && location.href === page && key === getKey() && autoEnabled() && !navigating;
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
-    const backupKey = getBackupKey();
+    const liteOnly = forceFlashLite();
+    const backupKey = liteOnly ? '' : getBackupKey();
     const models = backupKey ? permittedBackups() : [];
     const now = Date.now();
-    if ((forceFlashLite() || hydrogenAvailableAt(now) > now) && geminiAvailableAt(now) > now) {
+    if ((liteOnly || hydrogenAvailableAt(now) > now) && geminiAvailableAt(now) > now) {
       if (backupKey && backupStop) throw backupStop;
       const available = backupAvailableAt(models,now);
       if (available > now) throw providerWait(recoveryItem?.comments,available,now);
@@ -887,7 +892,7 @@
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
     const prompt = recapPrompt(comments,deeper,level);
     const backup = async () => {
-      if (!backupKey) throw providerWait(comments,Infinity);
+      if (!backupKey || forceFlashLite()) throw providerWait(comments,Infinity);
       const k = backupKey;
       const active = () => current() && k === getBackupKey();
       if (!active()) throw error('Comment recap canceled for this page.','canceled');
@@ -896,6 +901,7 @@
       const retryModels = [];
       for (const model of models) {
         if (!active()) throw error('Comment recap canceled for this page.','canceled');
+        if (forceFlashLite()) throw providerWait(comments,Infinity);
         if (backupBlockedUntil > Date.now() || (modelBlockedUntil.get(model.id) || 0) > Date.now()) {
           retryModels.push(model);
           continue;
@@ -914,10 +920,10 @@
       if (thin && !retryModels.length) throw error(THIN_COMMENTS,'ungrounded');
       throw providerWait(comments,backupAvailableAt(retryModels));
     };
-    // Try Hydrogen first in every recap mode. Only Hydrogen failures affect its
-    // retry window; they do not cool down Flash-Lite or fetch another batch.
+    // Only Hydrogen-first mode attempts Hydrogen. Its failures do not cool
+    // down Flash-Lite or fetch another comment batch.
     const dispatchTime = Date.now();
-    if (!forceFlashLite() && hydrogenAvailableAt(dispatchTime) <= dispatchTime) {
+    if (!liteOnly && !forceFlashLite() && hydrogenAvailableAt(dispatchTime) <= dispatchTime) {
       hydrogenStarts.push(dispatchTime);
       try {
         const value = await askGemini(key,prompt,comments.length,HYDROGEN_MODEL);
@@ -948,11 +954,11 @@
         return backup();
       }
       if (['unavailable','timeout','invalid'].includes(err?.kind) ||
-          (err?.status === 404 && (backupKey || !forceFlashLite()))) {
+          (err?.status === 404 && !liteOnly && !forceFlashLite())) {
         geminiRetryAfter = Math.max(geminiRetryAfter,Date.now() + (err?.status === 404 ? 300000 : 30000));
         return backup();
       }
-      if (backupKey && err?.kind === 'ungrounded') {
+      if (backupKey && !forceFlashLite() && err?.kind === 'ungrounded') {
         // A free backup can still extract useful details when Gemini declines.
         // Try now, without treating a lack of substance as a provider outage.
         if (backupAvailableAt(models) <= Date.now()) {
@@ -1293,7 +1299,7 @@
         if (event.isTrusted) setDetail(detailSelect.value);
       });
     }
-    const modelButton = node('button','yat-button yat-model','Model: Auto');
+    const modelButton = node('button','yat-button yat-model','Hydrogen first');
     modelButton.type = 'button';
     modelButton.addEventListener('click',event => {
       event.preventDefault();
@@ -1442,7 +1448,7 @@
     '.yat-paragraph{margin:0;white-space:pre-line;overflow-wrap:anywhere;color:inherit}',
     '.yat-button{font:600 12px/1.4 Roboto,Arial,sans-serif;color:#202124;background:#eef0f3;border:1px solid #a1a8b2;border-radius:9px;padding:2px 7px;cursor:pointer}',
     '.yat-deeper{margin-top:4px}',
-    '.yat-model{float:inline-end;margin:0 0 3px 6px;padding:3px 6px;font-size:10px}',
+    '.yat-model{float:inline-end;margin:0 0 3px 6px;padding:3px 7px;min-block-size:24px;font-size:11px}',
     '.yat-watch{margin:8px 0;display:flow-root}',
     '.yat-detail{float:inline-end;margin:0 0 3px 8px;padding:1px 4px;font:inherit;color:inherit;background:transparent;border:1px solid #80868b88;border-radius:5px;max-width:45%}',
     '.yat-next{margin-top:7px;padding-top:5px;border-top:1px solid #80868b66}',
