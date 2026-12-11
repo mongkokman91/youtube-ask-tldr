@@ -10,6 +10,8 @@ Your existing Gemini key stays saved. Choose **Enable comment recaps** once beca
 
 **Load more videos (mobile):** On YouTube Home and Subscriptions, when the supported native video continuation is present, scroll to **Load more videos** and click to open one batch of video cards. Previously loaded cards and comment recaps are unaffected. Watch pages, search, Shorts, and unsupported layouts keep YouTube’s normal behavior.
 
+**Video recap:** Tap **Recap video** under the comment recap on a supported regular video card or watch page. This sends the canonical URL of a verified public video to the selected Gemini model only, never to OpenRouter. One paragraph, at most 50 words, cached separately by video and language. Scrolling never requests a video recap; private/unlisted, unverified, or over-limit videos are not submitted. Use a [Gemini Free Tier key](https://aistudio.google.com/docs/video-understanding#youtube); Google’s separate daily video limits apply.
+
 **Watch page:** The recap also appears just below the player on regular YouTube video pages, above the comments. Opening a video with a saved recap reuses it without another model request. A missing recap uses the same public-comments and free-tier rules, only for the video you opened. The watch-page **Recap detail** menu (also in Violentmonkey’s script menu) offers **Short** (default), **Balanced**, and **Detailed**. Each setting has its own cache. This is for YouTube in a browser, not the native phone app.
 
 **Mobile comment loading:** When mobile watch HTML omits the comment list, the script may make one anonymous same-site setup request for the verified public video before reading the first batch. This does not load extra comment batches.
