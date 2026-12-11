@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.29
+// @version      0.3.30
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -41,13 +41,14 @@
   const API = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   // Both Gemini models are available on Google's Free Tier when using a Free Tier key.
   const HYDROGEN_MODEL = 'gemini-4-hydrogen', MODEL = 'gemini-3.5-flash-lite';
+  const VIDEO_RESERVE_MODEL = 'gemini-3.8-flash';
   const BACKUP_API = 'https://openrouter.ai/api/v1/chat/completions';
   const FREE_BACKUPS = [
     {id:'qwen/qwen3.8-27b:free',label:'Qwen',cache:'qwen'},
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.29';
+  const SCRIPT_VERSION = '0.3.30';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 45000;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), shortRouteBackoff = new Map();
@@ -634,7 +635,7 @@
     return fallback;
   }
   const RECAP_WRITERS = Object.freeze({
-    hydrogen:'Gemini 4 Hydrogen', 'flash-lite':'Gemini 3.5 Flash-Lite',
+    hydrogen:'Gemini 4 Hydrogen', 'flash-lite':'Gemini 3.5 Flash-Lite', 'flash-38':'Gemini 3.8 Flash',
     qwen:'Qwen 3.8 27B (backup)', gemma:'Gemma 4 31B (backup)'
   });
   function recapLabel(prefix, record) {
@@ -828,7 +829,7 @@
   function cachedVideoRecap(id,language) {
     const value = GM_getValue(videoRecapStorageKey(id,language),null);
     if (value?.id !== id || typeof value.language !== 'string' || value.language.toLowerCase() !== language.toLowerCase() ||
-        !['hydrogen','flash-lite'].includes(value.provider) || !Number.isFinite(value.at) ||
+        !['hydrogen','flash-lite','flash-38'].includes(value.provider) || !Number.isFinite(value.at) ||
         Date.now()-value.at >= VIDEO_RECAP_TTL) return null;
     const text = capVideoRecap(value.text,language);
     return text ? {...value,text} : null;
@@ -942,7 +943,7 @@
             if (code < 200 || code >= 300) return fail('Gemini couldn’t process this public video.','video-unavailable');
             try {
               const text = capVideoRecap(answer(JSON.parse(body)),language);
-              return text ? settle(resolve,{text,provider:model === MODEL ? 'flash-lite' : 'hydrogen'}) :
+              return text ? settle(resolve,{text,provider:model === MODEL ? 'flash-lite' : model === VIDEO_RESERVE_MODEL ? 'flash-38' : 'hydrogen'}) :
                 fail('Gemini couldn’t provide a recap from this video.','video-ungrounded');
             } catch { return fail('Gemini returned an incomplete video recap.','video-response'); }
           },
@@ -959,14 +960,14 @@
   }
   async function askAutoShortVideo(key,uri,language,current) {
     let last;
-    for (const model of forceFlashLite() ? [MODEL] : [MODEL,HYDROGEN_MODEL]) {
-      const now = Date.now(), lite = model === MODEL;
+    for (const model of forceFlashLite() ? [MODEL] : [MODEL,HYDROGEN_MODEL,VIDEO_RESERVE_MODEL]) {
+      const now = Date.now(), lite = model === MODEL, hydrogen = model === HYDROGEN_MODEL;
       if (!current()) throw error('Video recap canceled.','video-canceled');
-      if (Math.max(shortRouteBackoff.get(model) || 0,lite ? geminiAvailableAt(now) : hydrogenAvailableAt(now)) > now) continue;
+      if (Math.max(shortRouteBackoff.get(model) || 0,lite ? geminiAvailableAt(now) : hydrogen ? hydrogenAvailableAt(now) : now) > now) continue;
       trimWindow(starts);
       if (starts.length >= TOTAL_PER_WINDOW) break;
       starts.push(now);
-      if (!lite) hydrogenStarts.push(now);
+      if (hydrogen) hydrogenStarts.push(now);
       try { return await askVideoGemini(key,uri,language,model); }
       catch (err) {
         if (err?.sharedVideoQuota || !['video-quota','video-unavailable','video-timeout','video-response'].includes(err?.kind)) throw err;
