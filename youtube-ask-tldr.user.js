@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.28
+// @version      0.3.29
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,7 +47,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.28';
+  const SCRIPT_VERSION = '0.3.29';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 45000;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), shortRouteBackoff = new Map();
@@ -1008,6 +1008,10 @@
       void runVideoRecap(view,null,true);
     },SHORT_RECAP_SETTLE_MS);
   }
+  function showVideoFailure(automatic,kind) {
+    // Feed cards should not become error banners. Explicit requests still explain failures.
+    return !automatic || kind === 'video-auth';
+  }
   async function runVideoRecap(view,event,automatic=false) {
     if (automatic ? !canAutoShort() || !visibleShort(view) : !event?.isTrusted) return;
     if (!view.box?.isConnected || !liveView(view) || navigating) return;
@@ -1016,7 +1020,10 @@
     if (videoFlight) { setVideoNote(address,'Finish the other video recap first.'); status(id); return; }
     const key = getKey() || (!automatic && setKey());
     if (!key) return;
-    if (Date.now() < videoWaitUntil) { setVideoNote(address,videoWaitMessage); status(id); return; }
+    if (Date.now() < videoWaitUntil) {
+      if (!automatic) { setVideoNote(address,videoWaitMessage); status(id); }
+      return;
+    }
     const current = () => view.box.isConnected && !navigating && location.href === page &&
       key === getKey() && videoLanguage() === language && liveView(view);
     const canStartModel = () => current() && (!automatic || (!document.hidden && autoEnabled() && visibleShort(view)));
@@ -1037,7 +1044,7 @@
           videoWaitUntil = err.retryAt;
           videoWaitMessage = err.message;
         }
-        setVideoNote(address,err?.message || 'Couldn’t recap this video.');
+        if (showVideoFailure(automatic,err?.kind)) setVideoNote(address,err?.message || 'Couldn’t recap this video.');
       }
     } finally {
       videoFlight = null;
