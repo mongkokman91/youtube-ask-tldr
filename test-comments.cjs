@@ -35,17 +35,18 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
-const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,DETAIL,DEEP_CACHE,inFlight,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups}; function scheduleAuto() {} function canAuto() {return false;} })();';
+const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,DETAIL,DEEP_CACHE,inFlight,pending,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
 let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null, homeConfig='';
-const payloads=[]; let plan=[];
-const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeout,clearTimeout,
+const payloads=[]; let plan=[], quickWatchdogs=false, watchdogAborts=0;
+const box = vm.createContext({URL, Date, Intl, TextEncoder, AbortSignal,setTimeout:(f,ms)=>setTimeout(f,quickWatchdogs&&ms===19000?1:ms),clearTimeout,
   location:new URL('https://m.youtube.com/feed/subscriptions'),navigator:{language:'en-CA'},
   window:{},document:{},GM_getValue:(k,d)=>g.get(k)??d,GM_setValue:(k,v)=>g.set(k,v),GM_deleteValue:k=>g.delete(k),
   GM_xmlhttpRequest:config=>{
     payloads.push(config);
     if (plan.length) {
       const next=plan.shift();
+      if(next==='hang') return {abort(){watchdogAborts++;config.onabort();}};
       queueMicrotask(()=>{if (next==='timeout') config.ontimeout(); else config.onload({status:next[0],finalUrl:config.url,responseText:JSON.stringify(next[1])});});
       return {abort(){}};
     }
@@ -416,9 +417,51 @@ const f=box.testAPI;
   assert.deepEqual(recoverCalls(),[[gemini,hydrogen]],'bad credentials never start a fallback');
   assert.ok(!g.has(hydrogenRetry));
   f.hydrogenStarts.length=0;
-  at=payloads.length; plan=['timeout','timeout'];
-  await assert.rejects(run(),e=>e.kind==='timeout'&&e.comments.length===20);
+  at=payloads.length; plan=['hang',done];
+  quickWatchdogs=true;
+  assert.equal((await run()).provider,'flash-lite','watchdog records timeout before synchronous onabort');
+  quickWatchdogs=false;
+  assert.equal(watchdogAborts,1);
   assert.deepEqual(recoverCalls(),[[gemini,hydrogen],[gemini,lite]]);
+  g.delete(hydrogenRetry);
+  f.hydrogenStarts.length=0;
+  const malformed=[200,{status:'completed',output_text:'not JSON'}];
+  const unfinished=[200,{status:'in_progress'}];
+  const notRecap=[200,{status:'completed',output_text:'{"summary":"Missing decision"}'}];
+  const empty=[200,{status:'completed',output_text:'{"grounded":true,"summary":""}'}];
+  for(const invalid of [malformed,unfinished,notRecap,empty]){
+    g.delete(hydrogenRetry);
+    at=payloads.length; plan=[invalid,done];
+    assert.equal((await run()).provider,'flash-lite','malformed/incomplete 200 is not a thin batch');
+    assert.deepEqual(recoverCalls(),[[gemini,hydrogen],[gemini,lite]]);
+  }
+  g.delete(hydrogenRetry);
+  at=payloads.length; plan=[[200,{status:'completed',output_text:'{"grounded":false,"summary":""}'}]];
+  await assert.rejects(run(),e=>e.kind==='ungrounded');
+  assert.deepEqual(recoverCalls(),[[gemini,hydrogen]],'a deliberately thin batch is not a provider outage');
+  g.delete(hydrogenRetry);
+  f.hydrogenStarts.length=0;
+  at=payloads.length; plan=['timeout','timeout']; sent=[];
+  const timed=await run().then(()=>assert.fail('expected queued retry'),e=>e);
+  assert.equal(timed.kind,'provider-wait');
+  assert.equal(timed.comments.length,20);
+  assert.deepEqual(recoverCalls(),[[gemini,hydrogen],[gemini,lite]]);
+  assert.equal(sent.length,2);
+  const suppressed=payloads.length;
+  await assert.rejects(run(timed),e=>e.kind==='provider-wait' && e.comments===timed.comments);
+  assert.equal(payloads.length,suppressed,'when both routes cool down the retry dispatches neither');
+  at=payloads.length;
+  const hAt=Date.now()+14000;
+  g.set(hydrogenRetry,hAt);
+  f.setLiteRetryAt(Date.now()+85000);
+  await assert.rejects(run(timed),e=>e.kind==='provider-wait' && e.readyAt===hAt);
+  assert.equal(payloads.length,at,'earlier Hydrogen recovery controls the next wake');
+  g.delete(hydrogenRetry);
+  sent=[]; plan=[done];
+  assert.equal((await run(timed)).provider,'hydrogen');
+  assert.equal(sent.length,0,'retry reuses the retained sample without another YouTube request');
+  assert.deepEqual(recoverCalls(),[[gemini,hydrogen]]);
+  f.setLiteRetryAt(0);
   g.delete(hydrogenRetry);
   f.hydrogenStarts.length=0;
   f.hydrogenStarts.push(...Array(5).fill(Date.now()));
@@ -426,7 +469,34 @@ const f=box.testAPI;
   assert.equal((await run()).provider,'flash-lite');
   assert.deepEqual(recoverCalls(),[[gemini,lite]],'client pacing routes excess requests straight to Lite');
   g.set(hydrogenRetry,Date.now()+30000);
-  console.log('PASS: automatic and Go deeper Hydrogen routes; pacing, daily, per-minute, missing model, timeout, and bad key behavior without extra comment fetches.');
+  const ambiguous=[429,{error:{message:'RESOURCE_EXHAUSTED'}}];
+  at=payloads.length; plan=[ambiguous];
+  await assert.rejects(run(),e=>e.kind==='provider-wait','unclassified Lite quota with no OpenRouter queues instead of globally pausing');
+  assert.deepEqual(recoverCalls(),[[gemini,lite]]);
+  f.setLiteRetryAt(0);
+  f.hydrogenStarts.length=0;
+  g.delete(hydrogenRetry);
+  for(const k of g.keys()) if(k.startsWith(f.DEEP_CACHE) && k.endsWith(old)) g.delete(k);
+  f.starts.length=0;
+  const deeper={...ui,expanded:false,deepNote:'',box:{isConnected:true}};
+  at=payloads.length; plan=[unfinished,'timeout']; sent=[];
+  await f.runDeeper(deeper);
+  const queued=f.pending.get('next:'+old);
+  assert.equal(queued?.attempt,1,'Go deeper queues when both Gemini routes fail and there is no OpenRouter key');
+  assert.equal(deeper.deepNote,'');
+  assert.ok(queued.comments.length<=20);
+  assert.ok(queued.comments.every(row=>Number(/Viewer comment (\d+)/.exec(row)?.[1])>=20),'queued retry retains only deeper comments');
+  assert.deepEqual(recoverCalls(),[[gemini,hydrogen],[gemini,lite]]);
+  f.pending.delete('next:'+old);
+  sent=[]; plan=[done];
+  g.delete(hydrogenRetry);
+  await f.runDeeper(deeper,queued);
+  assert.equal(sent.length,0,'Go deeper recovery uses the already-read batch');
+  assert.equal(deeper.expanded,true);
+  f.setLiteRetryAt(0);
+  f.hydrogenStarts.length=0;
+  g.set(hydrogenRetry,Date.now()+30000);
+  console.log('PASS: settled watchdog, malformed and unfinished responses, bounded no-key waits, earliest recovery, and Go deeper sample reuse.');
 
   g.set('youtube-ask-tldr:qwen-free-key-v1','sk-or-local-test-only-12345');
   const requests=(...response)=>{at=payloads.length; plan=response;};
