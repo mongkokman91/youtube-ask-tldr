@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.21
+// @version      0.3.22
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,7 +47,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.21';
+  const SCRIPT_VERSION = '0.3.22';
   const DETAIL = PREFIX + 'detail-level-v1';
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
   const LEVELS = {
@@ -1390,7 +1390,96 @@
     }
     seen.delete(card);
   }
+  // Gate only the native continuation for the verified mobile video grid.
+  // Never intercept a fetch, an observer belonging to YouTube, or a comment cursor.
+  const MOBILE_VIDEO_CONTINUATION =
+    'div.rich-grid-renderer-contents > ytm-continuation-item-renderer.YtmContinuationItemRendererHost';
+  const FEED_HOLD = 'data-yat-video-held';
+  let feedGate = null;
+  function isVideoFeedPage() {
+    return !navigating && location.hostname === 'm.youtube.com' &&
+      (location.pathname === '/' || location.pathname === '/feed/subscriptions');
+  }
+  function feedVideoCards(grid) {
+    return [...grid.children].filter(x => x.matches('ytm-rich-item-renderer,ytm-video-with-context-renderer,ytm-media-item'));
+  }
+  function findVideoFeedContinuation() {
+    if (!isVideoFeedPage()) return null;
+    const candidates = [...document.querySelectorAll(MOBILE_VIDEO_CONTINUATION)].filter(x => {
+      const grid = x.parentElement;
+      return x.isConnected && grid?.matches('div.rich-grid-renderer-contents') &&
+        !grid.closest('[hidden],[aria-hidden="true"]') && grid.getClientRects().length &&
+        x.querySelector(':scope > div.spinner') && feedVideoCards(grid).length;
+    });
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+  function clearVideoFeedGate() {
+    const gate = feedGate;
+    if (!gate) return;
+    feedGate = null;
+    gate.observer.disconnect();
+    clearTimeout(gate.timer);
+    gate.sentinel?.removeAttribute(FEED_HOLD);
+    gate.button.remove();
+  }
+  function stopVideoFeedLoad(gate) {
+    clearTimeout(gate.timer);
+    gate.timer = undefined;
+    gate.released = false;
+    gate.baseline = null;
+    gate.sentinel?.setAttribute(FEED_HOLD,'');
+    gate.button.textContent = 'Load more videos';
+    gate.button.disabled = false;
+  }
+  function releaseVideoFeedPage(gate, event) {
+    if (!event.isTrusted || gate !== feedGate || gate.released || !isVideoFeedPage() ||
+        gate.page !== location.href || findVideoFeedContinuation() !== gate.sentinel) return;
+    event.preventDefault();
+    event.stopPropagation();
+    gate.baseline = new Set(feedVideoCards(gate.grid));
+    gate.released = true;
+    gate.button.textContent = 'Loading videos…';
+    gate.button.disabled = true;
+    gate.sentinel.removeAttribute(FEED_HOLD);
+    gate.sentinel.scrollIntoView({block:'nearest',inline:'nearest'});
+    gate.timer = setTimeout(() => {
+      if (gate !== feedGate || !gate.released) return;
+      stopVideoFeedLoad(gate);
+      syncVideoFeedGate();
+    },15000);
+  }
+  function syncVideoFeedGate() {
+    if (!isVideoFeedPage() || (feedGate && feedGate.page !== location.href)) clearVideoFeedGate();
+    const sentinel = findVideoFeedContinuation(), grid = sentinel?.parentElement;
+    if (!sentinel) {
+      // A native response can remove the old continuation before mounting its replacement.
+      if (!feedGate?.released || !feedGate.grid.isConnected) clearVideoFeedGate();
+      return;
+    }
+    if (!feedGate || feedGate.grid !== grid) {
+      clearVideoFeedGate();
+      const button = node('button','yat-button yat-load-videos','Load more videos');
+      button.type = 'button';
+      const gate = {page:location.href,grid,sentinel,button,released:false,baseline:null,
+        observer:new MutationObserver(syncVideoFeedGate)};
+      feedGate = gate;
+      button.addEventListener('click',event => releaseVideoFeedPage(gate,event));
+      gate.observer.observe(grid,{childList:true});
+    }
+    const gate = feedGate;
+    if (gate.sentinel !== sentinel) {
+      gate.sentinel.removeAttribute(FEED_HOLD);
+      gate.sentinel = sentinel;
+      stopVideoFeedLoad(gate);
+    } else if (gate.released && feedVideoCards(grid).some(card => !gate.baseline.has(card))) {
+      // Some native feeds keep the same continuation host after appending a batch.
+      stopVideoFeedLoad(gate);
+    }
+    if (!gate.released) sentinel.setAttribute(FEED_HOLD,'');
+    if (gate.button.nextElementSibling !== sentinel) sentinel.before(gate.button);
+  }
   function scan() {
+    syncVideoFeedGate();
     if (navigating) return;
     let changed = false;
     for (const [card, view] of seen) if (!card.isConnected || !card.contains(view.box) || (view.watch && !liveView(view))) { dispose(card, view); changed = true; }
@@ -1514,7 +1603,9 @@
     'html[dark] .yat-button,html[dark-theme] .yat-button{color:#f1f3f4;background:#262930;border-color:#8b929d}',
     '.yat-box.yat-mobile-feed{display:flow-root;inline-size:auto;margin:6px 12px 8px}',
     'html .yat-box.yat-mobile-feed:has(.yat-paragraph:not([hidden])){background:transparent;border-radius:0;border-block-start:1px solid #80868b55;padding:6px 0 0}',
-    '.yat-mobile-feed .yat-paragraph{clear:both;line-height:1.38}'
+    '.yat-mobile-feed .yat-paragraph{clear:both;line-height:1.38}',
+    'ytm-continuation-item-renderer[data-yat-video-held]{display:none!important}',
+    '.yat-load-videos{display:block;box-sizing:border-box;inline-size:calc(100% - 24px);flex:0 0 calc(100% - 24px);grid-column:1/-1;margin:9px 12px;min-block-size:36px;text-align:center}'
   ].join(''));
   document.head.append(css);
   new MutationObserver(records => {
@@ -1522,6 +1613,7 @@
   }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content','title','aria-label','content-type','video-id']});
   document.addEventListener('yt-navigate-start', () => {
     navigating = true;
+    clearVideoFeedGate();
     resetPending();
     cancelBudgetWake();
     recovery = false;
@@ -1539,6 +1631,7 @@
   window.addEventListener('popstate', () => { navigating = false; scheduleScan(); });
   document.addEventListener('visibilitychange', () => { scheduleAuto(); scheduleRecovery(); });
   window.addEventListener('focus', scheduleScan);
+  syncVideoFeedGate();
   scheduleScan();
 })();
 

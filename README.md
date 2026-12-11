@@ -8,6 +8,8 @@ Your existing Gemini key stays saved. Choose **Enable comment recaps** once beca
 
 **Mobile feed:** On regular mobile video cards with a horizontal title/author row, the recap renders below that row at the card’s full width. Plain one-line recaps may be broken into readable paragraphs without shortening the saved text. A thin batch does not show a warning; **Scan more comments** appears only if the first batch supplied a verified next batch. It never pages automatically.
 
+**Load more videos (mobile):** On YouTube Home and Subscriptions, when the supported native video continuation is present, scroll to **Load more videos** and click to open one batch of video cards. Previously loaded cards and comment recaps are unaffected. Watch pages, search, Shorts, and unsupported layouts keep YouTube’s normal behavior.
+
 **Watch page:** The recap also appears just below the player on regular YouTube video pages, above the comments. Opening a video with a saved recap reuses it without another model request. A missing recap uses the same public-comments and free-tier rules, only for the video you opened. The watch-page **Recap detail** menu (also in Violentmonkey’s script menu) offers **Short** (default), **Balanced**, and **Detailed**. Each setting has its own cache. This is for YouTube in a browser, not the native phone app.
 
 **Mobile comment loading:** When mobile watch HTML omits the comment list, the script may make one anonymous same-site setup request for the verified public video before reading the first batch. This does not load extra comment batches.

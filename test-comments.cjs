@@ -36,7 +36,8 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
 const main=source.slice(0,source.indexOf('  function canAuto(')) +
-  source.slice(source.indexOf('  function mobileFeedRecapRow('),source.indexOf('  function dispose(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,mobileRecapText,mobileFeedRecapRow,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,mount,enqueueProviderRetry,DETAIL,DEEP_CACHE,inFlight,pending,retryable,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} function isLoaded() {return true;} function withinShortShelf() {return true;} function nearViewport() {return true;} })();';
+  source.slice(source.indexOf('  function mobileFeedRecapRow('),source.indexOf('  function dispose(')) +
+  source.slice(source.indexOf('  // Gate only the native continuation'),source.indexOf('  function scan()')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,mobileRecapText,mobileFeedRecapRow,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,mount,syncVideoFeedGate,enqueueProviderRetry,DETAIL,DEEP_CACHE,inFlight,pending,retryable,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} function isLoaded() {return true;} function withinShortShelf() {return true;} function nearViewport() {return true;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
 let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null, homeConfig='';
 const payloads=[]; let plan=[], quickWatchdogs=false, watchdogAborts=0;
@@ -594,6 +595,112 @@ const f=box.testAPI;
   assert.deepEqual(nativeRow.children,[channel,info],'native flex row gets zero new flex children');
   f.listeners.delete(old);
   console.log('PASS: regular mobile recap gets a full-width sibling row without changing native title or existing bullet breaks.');
+
+  // Use the observed mobile feed hierarchy and real button click callback.
+  const hold='data-yat-video-held';
+  function feedEl(tag,cls=''){
+    const x=el(tag,cls), match=x.matches.bind(x), attrs=new Map();
+    Object.defineProperty(x,'nextElementSibling',{get(){
+      const list=this.parentElement?.children;
+      return list?.[list.indexOf(this)+1];
+    }});
+    x.matches=s=>s.split(',').some(v=>v==='div.rich-grid-renderer-contents' ?
+      x.tag==='div'&&x.className==='rich-grid-renderer-contents' : match(v.trim()));
+    x.getClientRects=()=>[{}];
+    x.hasAttribute=k=>attrs.has(k);
+    x.setAttribute=(k,v)=>attrs.set(k,v);
+    x.removeAttribute=k=>attrs.delete(k);
+    x.before=function(other){
+      other.remove();
+      other.parentElement=this.parentElement;
+      const siblings=this.parentElement.children;
+      siblings.splice(siblings.indexOf(this),0,other);
+    };
+    x.remove=function(){
+      const p=this.parentElement;
+      if(p){p.children.splice(p.children.indexOf(this),1);this.parentElement=null;}
+    };
+    return x;
+  }
+  let videoObserver, scrollReleases=0;
+  box.MutationObserver=class {
+    constructor(cb){this.trigger=cb;videoObserver=this;}
+    observe(target,options){this.target=target;this.options=options;}
+    disconnect(){this.disconnected=true;}
+  };
+  box.document.createElement=feedEl;
+  const grid=feedEl('div','rich-grid-renderer-contents');
+  const originalCard=feedEl('ytm-rich-item-renderer');
+  const makeSentinel=()=>{
+    const sentinel=feedEl('ytm-continuation-item-renderer','YtmContinuationItemRendererHost');
+    sentinel.append(feedEl('div','spinner'));
+    sentinel.querySelector=s=>s===':scope > div.spinner'?sentinel.children.find(c=>c.className==='spinner'):null;
+    sentinel.scrollIntoView=()=>{scrollReleases++;};
+    return sentinel;
+  };
+  const nativeOne=makeSentinel();
+  grid.append(originalCard,nativeOne);
+  box.document.querySelectorAll=selector=>{
+    assert.equal(selector,'div.rich-grid-renderer-contents > ytm-continuation-item-renderer.YtmContinuationItemRendererHost');
+    return grid.children.filter(c=>c.tag==='ytm-continuation-item-renderer'&&c.className==='YtmContinuationItemRendererHost');
+  };
+  box.location=new URL('https://m.youtube.com/feed/subscriptions');
+  f.syncVideoFeedGate();
+  const gate=grid.children.find(c=>c.className==='yat-button yat-load-videos');
+  const trustedFeedClick={isTrusted:true,preventDefault(){},stopPropagation(){}};
+  assert.equal(gate.textContent,'Load more videos');
+  assert.equal(gate.nextElementSibling,nativeOne);
+  assert.equal(nativeOne.hasAttribute(hold),true);
+  assert.equal(videoObserver.target,grid);
+  assert.equal(videoObserver.options.childList,true);
+  assert.ok(!videoObserver.options.subtree);
+  gate.handlers.click({...trustedFeedClick,isTrusted:false});
+  f.syncVideoFeedGate();
+  assert.equal(scrollReleases,0,'scroll/mutations or an untrusted click do not release the next page');
+  gate.handlers.click(trustedFeedClick);
+  gate.handlers.click(trustedFeedClick);
+  assert.equal(gate.disabled,true);
+  assert.equal(nativeOne.hasAttribute(hold),false);
+  assert.equal(scrollReleases,1,'one native reveal before settling, even with a double click');
+  const newCard=feedEl('ytm-rich-item-renderer');
+  nativeOne.before(newCard);
+  videoObserver.trigger();
+  assert.equal(originalCard.parentElement,grid);
+  assert.equal(newCard.parentElement,grid);
+  assert.equal(nativeOne.hasAttribute(hold),true,'even a reused native sentinel is gated after an added batch');
+  assert.equal(gate.disabled,false);
+  gate.handlers.click(trustedFeedClick);
+  const nativeTwo=makeSentinel();
+  nativeOne.remove();
+  videoObserver.trigger();
+  assert.equal(gate.disabled,true,'keep the gate during transient native replacement');
+  grid.append(nativeTwo);
+  videoObserver.trigger();
+  assert.equal(scrollReleases,2);
+  assert.equal(nativeTwo.hasAttribute(hold),true,'the next native sentinel is held until another click');
+  assert.equal(nativeOne.hasAttribute(hold),false,'detached native sentinel does not keep a hidden marker');
+  assert.equal(gate.nextElementSibling,nativeTwo);
+  for(const path of ['watch?v=legacyvid01','results?search_query=test','shorts/legacyvid01','feed/library']) {
+    box.location=new URL('https://m.youtube.com/'+path);
+    f.syncVideoFeedGate();
+    assert.equal(nativeTwo.hasAttribute(hold),false);
+    assert.equal(gate.parentElement,null);
+  }
+  box.location=new URL('https://www.youtube.com/feed/subscriptions');
+  f.syncVideoFeedGate();
+  assert.equal(nativeTwo.hasAttribute(hold),false,'unverified desktop DOM stays unchanged');
+  box.location=new URL('https://m.youtube.com/');
+  f.syncVideoFeedGate();
+  assert.equal(nativeTwo.hasAttribute(hold),true,'mobile Home supports the same verified feed gate');
+  nativeTwo.children[0].remove();
+  f.syncVideoFeedGate();
+  assert.equal(nativeTwo.hasAttribute(hold),false,'unverified continuation shapes are ignored');
+  assert.equal(originalCard.parentElement,grid);
+  assert.equal(newCard.parentElement,grid);
+  box.location=new URL('https://m.youtube.com/feed/subscriptions');
+  box.document.createElement=el;
+  assert.match(source,/ytm-continuation-item-renderer\[data-yat-video-held\]\{display:none!important\}/);
+  console.log('PASS: native Home/Subscriptions feed is gated one batch per click, without touching loaded cards or other paths.');
   
   f.mount(card,old,parent,false,'');
   const mounted=[...f.listeners.get(old).views][0];
