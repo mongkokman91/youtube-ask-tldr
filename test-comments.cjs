@@ -35,7 +35,8 @@ function reply({id, n, target='comments-section', next, modernMode=false, disabl
 
 const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
-const main=source.slice(0,source.indexOf('  function canAuto(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,DETAIL,DEEP_CACHE,inFlight,pending,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} })();';
+const main=source.slice(0,source.indexOf('  function canAuto(')) +
+  source.slice(source.indexOf('  function mount('),source.indexOf('  function dispose(')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,mount,enqueueProviderRetry,DETAIL,DEEP_CACHE,inFlight,pending,retryable,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} function isLoaded() {return true;} function withinShortShelf() {return true;} function nearViewport() {return true;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
 let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null, homeConfig='';
 const payloads=[]; let plan=[], quickWatchdogs=false, watchdogAborts=0;
@@ -333,7 +334,8 @@ const f=box.testAPI;
   for(const id of ['auto1','auto2','auto3']) f.inFlight.add(id);
   sent=[];
   const waiting=f.runDeeper(many);
-  assert.match(many.note.textContent,/queued/);
+  assert.equal(many.note.textContent,'');
+  assert.equal(many.deepButton.textContent,'Queued');
   assert.equal(many.deepButton.disabled,true);
   assert.equal(sent.length,0,'no request while all run slots are occupied');
   f.inFlight.clear();
@@ -497,6 +499,70 @@ const f=box.testAPI;
   f.hydrogenStarts.length=0;
   g.set(hydrogenRetry,Date.now()+30000);
   console.log('PASS: settled watchdog, malformed and unfinished responses, bounded no-key waits, earliest recovery, and Go deeper sample reuse.');
+
+  // Mount the actual card controls, including the trusted click callbacks.
+  function el(tag){
+    return {tag,children:[],handlers:{},isConnected:true,style:{},
+      append(...xs){for(const x of xs){x.parentElement=this;this.children.push(x);}},
+      addEventListener(type,fn){this.handlers[type]=fn;},setAttribute(k,v){this[k]=v;}};
+  }
+  box.document.createElement=el;
+  box.GM_addValueChangeListener=()=>0;
+  const parent=el('div');
+  f.listeners.delete(old);
+  f.mount(card,old,parent,false,'');
+  const mounted=[...f.listeners.get(old).views][0];
+  for(const key of g.keys()) if(key.startsWith(f.DEEP_CACHE)&&key.endsWith(old)) g.delete(key);
+  const retryErr={kind:'provider-wait',readyAt:Date.now()+3000,comments:['A saved, cleaned comment.']};
+  const trustedClick={isTrusted:true,preventDefault(){},stopPropagation(){}};
+  const firstText=mounted.body.textContent;
+  assert.ok(firstText,'the first recap is already shown');
+  const uiRequestStart=payloads.length;
+  f.enqueueProviderRetry(mounted,box.location.href,retryErr,null,true);
+  f.status(old,null);
+  assert.equal(mounted.note.hidden,true,'manual next batch has no provider-warning note');
+  assert.equal(mounted.deepButton.textContent,'Queued');
+  assert.equal(mounted.deepButton.disabled,true);
+  assert.equal(mounted.body.textContent,firstText,'first recap stays visible');
+  f.pending.delete('next:'+old);
+  f.enqueueProviderRetry(mounted,box.location.href,retryErr,{attempt:3},true);
+  f.status(old,null);
+  assert.equal(mounted.deepButton.textContent,'Retry more comments');
+  assert.equal(mounted.deepButton.disabled,false);
+  assert.equal(mounted.note.hidden,true);
+  mounted.deepButton.handlers.click(trustedClick);
+  assert.equal(f.pending.get('next:'+old).comments,retryErr.comments,'manual next retry retains the same sample');
+  assert.equal(mounted.deepButton.textContent,'Queued');
+  assert.equal(mounted.body.textContent,firstText);
+  f.pending.delete('next:'+old);
+  for(const key of g.keys()) if(key.startsWith('youtube-ask-tldr:comments-v5:')&&key.endsWith(old)) g.delete(key);
+  f.enqueueProviderRetry(mounted,box.location.href,retryErr,null);
+  f.status(old,null);
+  assert.equal(mounted.note.hidden,true,'initial background retries show no note at all');
+  assert.equal(mounted.box.hidden,true,'no empty warning-only feed card');
+  assert.equal(mounted.button.hidden,true);
+  f.pending.delete(old);
+  f.enqueueProviderRetry(mounted,box.location.href,retryErr,{attempt:3});
+  f.status(old,null);
+  assert.equal(mounted.button.textContent,'Retry recap');
+  assert.equal(mounted.button.hidden,false);
+  assert.equal(mounted.box.hidden,false);
+  mounted.button.handlers.click(trustedClick);
+  assert.equal(mounted.button.textContent,'Queued');
+  assert.equal(mounted.button.disabled,true);
+  assert.equal(f.pending.get(old).comments,retryErr.comments,'manual first retry retains the same sample');
+  assert.equal(payloads.length,uiRequestStart,'rendering and clicks do not send a request outside the scheduler');
+  f.pending.delete(old);
+  f.starts.length=0;
+  f.hydrogenStarts.length=0;
+  g.delete(hydrogenRetry);
+  plan=[[403,{error:{message:'API_KEY_INVALID'}}]];
+  await f.runDeeper(mounted);
+  assert.match(mounted.note.textContent,/rejected the key/,'an actionable credential error is still visible');
+  assert.equal(mounted.note.hidden,false);
+  g.set(hydrogenRetry,Date.now()+30000);
+  f.listeners.delete(old);
+  console.log('PASS: mounted recap retries stay quiet with and without a saved first batch; terminal buttons preserve their samples.');
 
   g.set('youtube-ask-tldr:qwen-free-key-v1','sk-or-local-test-only-12345');
   const requests=(...response)=>{at=payloads.length; plan=response;};
