@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.22
+// @version      0.3.23
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,7 +47,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.22';
+  const SCRIPT_VERSION = '0.3.23';
   const DETAIL = PREFIX + 'detail-level-v1';
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
   const LEVELS = {
@@ -522,21 +522,40 @@
     const lines = [...new Set(input.split(/\r?\n/u).map(line => paragraph(line).replace(/^•\s*/u,'').trim()).filter(Boolean))];
     return lines.length > 1 ? lines.map(line => '• ' + line).join('\n') : (lines[0] || '');
   }
-  function mobileRecapText(summary) {
-    if (summary.length < 180 || summary.includes('\n') || typeof Intl.Segmenter !== 'function') return summary;
+  function mobileRecapItems(summary) {
+    const items = summary.split(/\r?\n|\s+•\s+/u)
+      .map(part => part.replace(/^\s*•\s*/u,'').trim()).filter(Boolean);
+    // Preserve existing bullet grouping, punctuation and order.
+    if (items.length !== 1 || typeof Intl.Segmenter !== 'function') return items;
+    const line = items[0];
+    const han = /\p{Script=Han}/u.test(line);
+    if (line.length < (han ? 90 : 155)) return items;
     let sentences;
     try {
-      const segmenter = new Intl.Segmenter(navigator.language || 'en',{granularity:'sentence'});
-      sentences = [...segmenter.segment(summary)].map(x => x.segment.trim()).filter(Boolean);
-    } catch { return summary; }
-    if (sentences.length < 2) return summary;
+      const segmenter = new Intl.Segmenter(han ? 'zh' : navigator.language || 'en',{granularity:'sentence'});
+      sentences = [...segmenter.segment(line)].map(x => x.segment.trim()).filter(Boolean);
+    } catch { return items; }
+    if (sentences.length < 2) return items;
     const blocks = [];
     for (const sentence of sentences) {
-      if (blocks.length && (blocks.at(-1).length < 85 || blocks.length === 4))
-        blocks[blocks.length - 1] += ' ' + sentence;
-      else blocks.push(sentence);
+      // Keep dependent follow-up sentences with their preceding context so
+      // a new bullet does not lose a speaker, reference, or caveat.
+      const dependent = /^(?:(?:and|also|but|then|because|it|its|they|their|he|his|she|her|this|that|these|those)\b|但|不过|然后|所以|同时|此外|这|该|其|他|她|它|也)/iu.test(sentence);
+      const prior = blocks.at(-1) || '';
+      const abbrev = /(?:\b(?:Mr|Ms|Mrs|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e)\.|(?:\b[A-Z]\.){2,})$/u.test(prior);
+      if (blocks.length && (prior.length < (han ? 30 : 75) || blocks.length === 4 || dependent || abbrev)) {
+        const separator = han && /[。！？]$/u.test(prior) && /^\p{Script=Han}/u.test(sentence) ? '' : ' ';
+        blocks[blocks.length - 1] += separator + sentence;
+      } else blocks.push(sentence);
     }
-    return blocks.join('\n\n');
+    return blocks;
+  }
+  const renderedMobileRecaps = new WeakMap();
+  function renderRecapBody(body, text, mobile) {
+    if (!mobile) { body.textContent = text; return; }
+    if (renderedMobileRecaps.get(body) === text) return;
+    renderedMobileRecaps.set(body,text);
+    body.replaceChildren(...mobileRecapItems(text).map(item => node('li','yat-recap-item',item)));
   }
   // Narrow whole-response matches only. Do not suppress a recap that actually
   // quotes these words alongside other takeaways.
@@ -625,7 +644,7 @@
       const summary = oldThin ? '' : savedSummary;
       const enabled = autoEnabled(), key = getKey();
       const setup = !summary && view === first && (!enabled || !key);
-      view.body.textContent = view.mobileFeed ? mobileRecapText(summary) : summary;
+      renderRecapBody(view.body,summary,view.mobileFeed);
       view.body.hidden = !summary;
       view.label.textContent = summary ? recapLabel('Comment recap',cached) : '';
       view.label.hidden = !summary;
@@ -633,7 +652,7 @@
       const extraText = thinRecapText(savedExtra) ? '' : savedExtra;
       view.deepSection.hidden = !extraText;
       view.deepLabel.textContent = extraText ? recapLabel('Next comments',expanded) : '';
-      view.deepBody.textContent = view.mobileFeed ? mobileRecapText(extraText) : extraText;
+      renderRecapBody(view.deepBody,extraText,view.mobileFeed);
       view.deepButton.setAttribute('aria-expanded', String(!!extraText));
       if (view.detailSelect) view.detailSelect.value = detailLevel();
       if (view.modelButton) {
@@ -1313,8 +1332,16 @@
     const row = parent.closest('.media-item-details'), item = row?.parentElement;
     // The native details row lays out its avatar and metadata horizontally.
     // Place the recap after it, not inside it as another flex column.
-    return item?.matches('ytm-media-item') && card.contains(item) &&
-      !item.closest('a[href],button,[role="button"]') ? row : null;
+    if (item?.matches('ytm-media-item') && card.contains(item) &&
+        !item.closest('a[href],button,[role="button"]')) return row;
+    if (location.pathname !== '/') return null;
+    // Home's full-bleed Lockup has another flex row around its title/avatar.
+    // Put the recap after the whole metadata block in the vertical card host.
+    const view = parent.closest('yt-lockup-metadata-view-model');
+    const metadata = view?.parentElement, host = metadata?.parentElement;
+    return metadata?.matches('div.ytLockupViewModelMetadata') &&
+      host?.matches('div.ytLockupViewModelHost.ytLockupViewModelVertical.ytLockupViewModelFullbleed') &&
+      card.contains(host) && !host.closest('a[href],button,[role="button"]') ? metadata : null;
   }
   function mount(card, id, parent, short, title, watch = false) {
     const mobileRow = !watch && !short ? mobileFeedRecapRow(card,parent) : null;
@@ -1322,7 +1349,8 @@
       mobileRow ? 'yat-box yat-mobile-feed' : 'yat-box');
     box.setAttribute('aria-label', 'YouTube comment recap');
     box.setAttribute('data-yat-version',SCRIPT_VERSION);
-    const label = node('span', 'yat-label'), body = node('p', 'yat-paragraph'), button = node('button', 'yat-button','TL;DR'), note = node('span', 'yat-note');
+    const recapBody = () => mobileRow ? node('ul','yat-paragraph yat-recap-list') : node('p','yat-paragraph');
+    const label = node('span', 'yat-label'), body = recapBody(), button = node('button', 'yat-button','TL;DR'), note = node('span', 'yat-note');
     button.type = 'button';
     note.setAttribute('role', 'status');
     button.addEventListener('click', event => {
@@ -1332,7 +1360,7 @@
     });
     const deepButton = node('button','yat-button yat-deeper','Recap more comments');
     const deepSection = node('div','yat-next');
-    const deepLabel = node('span','yat-label'), deepBody = node('p','yat-paragraph');
+    const deepLabel = node('span','yat-label'), deepBody = recapBody();
     deepSection.hidden = true;
     deepSection.append(deepLabel, deepBody);
     deepButton.type = 'button';
@@ -1604,6 +1632,9 @@
     '.yat-box.yat-mobile-feed{display:flow-root;inline-size:auto;margin:6px 12px 8px}',
     'html .yat-box.yat-mobile-feed:has(.yat-paragraph:not([hidden])){background:transparent;border-radius:0;border-block-start:1px solid #80868b55;padding:6px 0 0}',
     '.yat-mobile-feed .yat-paragraph{clear:both;line-height:1.38}',
+    '.yat-mobile-feed .yat-recap-list{margin:0;padding-inline-start:1.35em;list-style:disc outside;white-space:normal}',
+    '.yat-recap-list>.yat-recap-item{display:list-item;margin:0;padding:0;overflow-wrap:anywhere}',
+    '.yat-recap-list>.yat-recap-item+.yat-recap-item{margin-block-start:4px}',
     'ytm-continuation-item-renderer[data-yat-video-held]{display:none!important}',
     '.yat-load-videos{display:block;box-sizing:border-box;inline-size:calc(100% - 24px);flex:0 0 calc(100% - 24px);grid-column:1/-1;margin:9px 12px;min-block-size:36px;text-align:center}'
   ].join(''));

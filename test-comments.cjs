@@ -37,7 +37,7 @@ const marker='  function inViewport(view) {';
 assert.ok(source.includes(marker));
 const main=source.slice(0,source.indexOf('  function canAuto(')) +
   source.slice(source.indexOf('  function mobileFeedRecapRow('),source.indexOf('  function dispose(')) +
-  source.slice(source.indexOf('  // Gate only the native continuation'),source.indexOf('  function scan()')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,mobileRecapText,mobileFeedRecapRow,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,mount,syncVideoFeedGate,enqueueProviderRetry,DETAIL,DEEP_CACHE,inFlight,pending,retryable,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} function isLoaded() {return true;} function withinShortShelf() {return true;} function nearViewport() {return true;} })();';
+  source.slice(source.indexOf('  // Gate only the native continuation'),source.indexOf('  function scan()')) + '\n globalThis.testAPI={initialObject,initialComments,commentPage,fetchPublicComments,paragraph,takeawayText,answer,mobileRecapItems,mobileFeedRecapRow,cache,ytConfig,commentClientVersion,request,run,runDeeper,status,listeners,detailLevel,toggleRecapModel,recapPrompt,watchTarget,liveView,mount,syncVideoFeedGate,enqueueProviderRetry,DETAIL,DEEP_CACHE,inFlight,pending,retryable,starts,hydrogenStarts,publicCommentClients,recentFirstBatches,setupLookups,setLiteRetryAt:at=>{geminiRetryAfter=at; geminiQuotaDay="";}}; function scheduleAuto() {} function canAuto() {return false;} function isLoaded() {return true;} function withinShortShelf() {return true;} function nearViewport() {return true;} })();';
 const g=new Map([['youtube-ask-tldr:gemini-key','fake-key'],['youtube-ask-tldr:page-autofill',true]]);
 let sent=[], selected=old, active=true, htmlOverride=null, pageCase='normal', onFirst=null, homeConfig='';
 const payloads=[]; let plan=[], quickWatchdogs=false, watchdogAborts=0;
@@ -563,8 +563,13 @@ const f=box.testAPI;
   function el(tag,cls=''){
     return {tag,className:cls,children:[],handlers:{},isConnected:true,style:{},
       append(...xs){for(const x of xs){x.parentElement=this;this.children.push(x);}},
+      replaceChildren(...xs){this.children=[];this.append(...xs);},
       after(x){const p=this.parentElement;x.parentElement=p;p.children.splice(p.children.indexOf(this)+1,0,x);},
-      matches(s){return s===this.tag || s==='.'+this.className;},
+      matches(s){return s.split(',').some(part=>{
+        const m=/^([\w-]*)?((?:\.[\w-]+)*)$/.exec(part.trim());
+        return m && (!m[1] || m[1]===this.tag) && m[2].split('.').filter(Boolean)
+          .every(cls=>this.className.split(' ').includes(cls));
+      });},
       closest(s){return this.matches(s)?this:this.parentElement?.closest(s)||null;},
       contains(n){return n===this||this.children.some(c=>c.contains(n));},
       addEventListener(type,fn){this.handlers[type]=fn;},setAttribute(k,v){this[k]=v;}};
@@ -583,18 +588,78 @@ const f=box.testAPI;
   box.location=altHost;
   assert.equal(f.mobileFeedRecapRow(el('ytm-media-item'),info),null,'unrelated media rows are not used');
   const sample='This is a complete sentence about how the recap fits under the full title instead of narrowing it into a tiny column. The next sentence includes useful details that can stay readable as its own short paragraph without deleting anything.';
-  assert.equal(f.mobileRecapText(sample).replaceAll('\n\n',' '),sample);
-  assert.match(f.mobileRecapText(sample),/\n\n/);
+  assert.equal(Array.from(f.mobileRecapItems(sample)).join(' '),sample);
+  assert.equal(f.mobileRecapItems(sample).length,2);
   const bullets='• '+sample+'\n• Already formatted.';
-  assert.equal(f.mobileRecapText(bullets),bullets,'existing bullet breaks survive');
+  assert.deepEqual(Array.from(f.mobileRecapItems(bullets)),[sample,'Already formatted.'],'existing bullet breaks survive');
   f.listeners.delete(old);f.mount(outer,old,info,false,'');
   const own=[...f.listeners.get(old).views][0];
   assert.ok(own.box.className.includes('yat-mobile-feed'));
   assert.equal(own.box.parentElement,item);
   assert.deepEqual(item.children.map(x=>x.className),['thumb','media-item-details','yat-box yat-mobile-feed']);
   assert.deepEqual(nativeRow.children,[channel,info],'native flex row gets zero new flex children');
+  assert.equal(own.body.tag,'ul');
   f.listeners.delete(old);
   console.log('PASS: regular mobile recap gets a full-width sibling row without changing native title or existing bullet breaks.');
+
+  // Confirmed OnePlus Home DOM: title flex area is nested beneath the native
+  // metadata wrapper within the vertical full-bleed Lockup.
+  box.location=new URL('https://m.youtube.com/');
+  function makeHome(id,text,provider) {
+    const home=el('yt-lockup-view-model'),
+      host=el('div','ytLockupViewModelHost ytLockupViewModelVertical ytLockupViewModelFullbleed'),
+      nativeMeta=el('div','ytLockupViewModelMetadata'), metaRow=el('yt-lockup-metadata-view-model'),
+      avatar=el('div','ytLockupMetadataViewModelAvatar'), titleBox=el('div','ytLockupMetadataViewModelTextContainer');
+    const link={href:'https://m.youtube.com/watch?v='+id,closest:()=>null,getAttribute:()=>''};
+    home.querySelector=()=>null;
+    home.querySelectorAll=()=>[link];
+    home.append(host);
+    host.append(el('div','thumbnail'),nativeMeta);
+    nativeMeta.append(metaRow);
+    metaRow.append(avatar,titleBox);
+    const ns=f.detailLevel()==='balanced'?'':f.detailLevel()+':';
+    g.set('youtube-ask-tldr:comments-v5:'+ns+id,{id,text,count:20,at:Date.now(),provider});
+    assert.equal(f.mobileFeedRecapRow(home,titleBox),nativeMeta);
+    f.mount(home,id,titleBox,false,'');
+    const view=[...f.listeners.get(id).views][0];
+    assert.equal(view.box.parentElement,host);
+    assert.deepEqual(host.children,[host.children[0],nativeMeta,view.box]);
+    assert.deepEqual(metaRow.children,[avatar,titleBox]);
+    assert.equal(titleBox.children.length,0,'recap does not become another child of the title flex box');
+    assert.equal(view.body.tag,'ul');
+    assert.ok(view.body.children.every(x=>x.tag==='li'));
+    return {view,home,host,nativeMeta,titleBox,ns};
+  }
+  const noRefetch=payloads.length, noYouTubeReload=sent.length;
+  const plainHome='Viewers pointed to the March price jump as the moment the same plan stopped making sense for regular users, even with renewal credits. Maya said the 12:34 comparison set a completely different baseline because the earlier quote did not include a monitoring fee. She said the final quote still excluded taxes. A third commenter checked the advertised cost against their receipt and noted that the optional service was still charged separately.';
+  const firstHome=makeHome('homeENabc01',plainHome,'hydrogen');
+  const firstItems=firstHome.view.body.children.map(x=>x.textContent);
+  assert.ok(firstItems.length>=2,'long unbulleted first recap becomes multiple list points');
+  assert.equal(firstItems.join(' '),plainHome);
+  assert.ok(firstItems.some(x=>x.includes('Maya said the 12:34')&&x.includes('She said the final quote')));
+  assert.match(firstHome.view.label.textContent,/Written by Gemini 4 Hydrogen$/);
+  const chinese='陈女士在01:09指出，第一批票价只包含基础服务，第二批才把手续费写明。她另补充说账单上的日期是星期二，不是星期一。林先生实测旧设备可以连接，但他提醒这个结果只适用于同一版本的固件。周女士在02:48比较了两张截图，确认原帖把官方公告和第三方转发混在一起了。';
+  const zhHome=makeHome('homeZHabc02',chinese,'flash-lite');
+  const zhItems=zhHome.view.body.children.map(x=>x.textContent);
+  assert.ok(zhItems.length>=2,'unbulleted Chinese summaries split at Chinese sentence punctuation');
+  assert.equal(zhItems.join('').replace(/\s+/gu,''),chinese.replace(/\s+/gu,''));
+  assert.ok(zhItems.some(x=>x.includes('陈女士在01:09')&&x.includes('她另补充说')));
+  const four=['01:42 作者先解释改动的原因。','The reviewer pointed to 03:20 as the comparison that matters.',
+    'Lina still finds the previous version easier because the menus do not move.','The original scene is at 07:31; the timestamp in a reply refers to a different clip.'];
+  const lastHome=makeHome('homeENDab03',four.map(x=>'• '+x).join('\n'),'hydrogen');
+  assert.deepEqual(lastHome.view.body.children.map(x=>x.textContent),four,'existing four points stay four distinct semantic items');
+  const deeperPoints=['Distinct second-batch point.','另一位留言者说，04:55 才展示设置。'];
+  g.set(f.DEEP_CACHE+lastHome.ns+'homeENDab03',{id:'homeENDab03',text:deeperPoints.join('\n'),count:20,at:Date.now(),provider:'flash-lite'});
+  lastHome.view.expanded=true;
+  f.status('homeENDab03',null);
+  assert.equal(lastHome.view.deepBody.tag,'ul');
+  assert.deepEqual(lastHome.view.deepBody.children.map(x=>x.textContent),deeperPoints);
+  assert.match(lastHome.view.deepLabel.textContent,/Written by Gemini 3\.5 Flash-Lite$/);
+  assert.equal(payloads.length,noRefetch,'Home presentation does not request a model');
+  assert.equal(sent.length,noYouTubeReload,'Home presentation does not refetch YouTube comments');
+  for(const id of ['homeENabc01','homeZHabc02','homeENDab03']) f.listeners.delete(id);
+  box.location=altHost;
+  console.log('PASS: Home full-bleed Lockup uses real list items for English, Chinese, existing bullets and deeper attribution without any request.');
 
   // Use the observed mobile feed hierarchy and real button click callback.
   const hold='data-yat-video-held';
