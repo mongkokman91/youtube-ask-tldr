@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.18
+// @version      0.3.19
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,7 +47,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.18';
+  const SCRIPT_VERSION = '0.3.19';
   const DETAIL = PREFIX + 'detail-level-v1';
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
   const LEVELS = {
@@ -81,7 +81,7 @@
       summary:{type:'string', description:'Short takeaways in the requested detail level, strongest first, one per line. Keep specifics and attribution. Empty when not grounded.'}
     }, required:['grounded','summary']
   }};
-  const serviceRetries = [], starts = [], hydrogenStarts = [], pending = new Map();
+  const serviceRetries = [], starts = [], hydrogenStarts = [], pending = new Map(), retryable = new Map();
   let pendingTimer;
   const WINDOW_MS = 61000, NORMAL_PER_WINDOW = 8, TOTAL_PER_WINDOW = 10, HYDROGEN_PER_WINDOW = 5;
   let budgetTimer, waitingForBudget = false;
@@ -606,23 +606,29 @@
         view.modelButton.setAttribute('aria-label',lite ? 'Recap model: Flash-Lite. Switch to Auto' :
           'Recap model: Auto, Hydrogen first. Switch to Flash-Lite');
       }
-      view.button.hidden = !setup;
-      view.button.textContent = key ? 'Enable comment recaps' : 'Set key for comment recaps';
+      const firstJob = pending.get(id), next = pendingKey(id,true);
+      const firstRetry = !summary && enabled && key && retryable.has(id);
+      const manualFirstQueued = !summary && enabled && key && firstJob?.manual;
+      const deepQueued = deepWaiting.has(id) || pending.has(next), deepRetry = retryable.has(next);
+      view.button.hidden = !setup && !firstRetry && !manualFirstQueued;
+      view.button.disabled = Boolean(manualFirstQueued || (firstRetry && (pause || inFlight.has(id))));
+      view.button.textContent = manualFirstQueued ? 'Queued' : firstRetry ? 'Retry recap' :
+        key ? 'Enable comment recaps' : 'Set key for comment recaps';
       const error = enabled && key && !summary ? errors.get(id) : '';
-      view.note.textContent = summary ? '' : inFlight.has(id) ? 'Reading top comments…' :
-        (view === first && enabled && key && (pause || (cooldownUntil && 'Gemini’s per-minute limit was reached. Retrying visible recaps after a cooldown.') || (waitingForBudget && 'More recaps will load when the free-tier request window clears.'))) ||
-        (enabled && key && pending.has(id) && queuedMessage(pending.get(id))) || error || '';
+      const showPause = enabled && key && pause && (view === first || firstRetry || manualFirstQueued || deepQueued || deepRetry);
+      view.note.textContent = showPause || (summary || firstJob ? '' :
+        inFlight.has(id) && !view.deepBusy ? 'Reading top comments…' : error || '');
       if (view.deepButton) {
         const thin = error === THIN_COMMENTS;
-        view.deepButton.hidden = (!summary && !thin) || !enabled || !key;
-        view.deepButton.disabled = inFlight.has(id) || deepWaiting.has(id) || pending.has(pendingKey(id,true));
-        view.deepButton.textContent = expanded ? 'Hide next recap' : 'Recap more comments';
-        if (deepWaiting.has(id)) view.note.textContent = 'Deeper recap queued. No need to click again.';
-        else if (pending.has(pendingKey(id,true))) view.note.textContent = queuedMessage(pending.get(pendingKey(id,true)));
-        else if (view.deepBusy || view.deepNote) view.note.textContent = view.deepBusy ? 'Reading more top comments…' : view.deepNote;
+        view.deepButton.hidden = (!summary && !thin && !deepQueued && !deepRetry && !view.deepBusy) || !enabled || !key;
+        view.deepButton.disabled = Boolean(inFlight.has(id) || deepQueued || (deepRetry && pause));
+        view.deepButton.textContent = expanded ? 'Hide next recap' : deepQueued ? 'Queued' :
+          view.deepBusy ? 'Recapping…' : deepRetry ? 'Retry more comments' : 'Recap more comments';
+        if (!deepQueued && !view.deepBusy && view.deepNote) view.note.textContent = view.deepNote;
       }
       view.note.hidden = !view.note.textContent;
-      view.box.hidden = !summary && !extraText && !setup && view.note.hidden && view.modelButton?.hidden !== false;
+      view.box.hidden = !summary && !extraText && view.button.hidden && view.note.hidden &&
+        view.deepButton?.hidden !== false && view.modelButton?.hidden !== false;
     }
   }
   function refresh() {
@@ -758,24 +764,45 @@
   function providerWait(comments, backupAt, now = Date.now()) {
     const hydrogenAt = forceFlashLite() ? Infinity : hydrogenAvailableAt(now);
     return {kind:'provider-wait', comments, readyAt:Math.max(now + 1500,
-      Math.min(backupAt,geminiAvailableAt(now),hydrogenAt)),
-      message:'Free recap services are busy. Retrying automatically.'};
+      Math.min(backupAt,geminiAvailableAt(now),hydrogenAt))};
   }
   const pendingKey = (id, deeper = false) => deeper ? 'next:' + id : id;
+  function offerRetry(item) {
+    const key = pendingKey(item.id,item.deeper);
+    retryable.delete(key);
+    if (retryable.size >= 30) retryable.delete(retryable.keys().next().value);
+    retryable.set(key,item);
+  }
+  function putPending(item) {
+    const key = pendingKey(item.id,item.deeper);
+    if (!pending.has(key) && pending.size >= 30) {
+      const oldKey = pending.keys().next().value, old = pending.get(oldKey);
+      pending.delete(oldKey);
+      if (old?.providerWait) offerRetry(old);
+      status(old?.id || oldKey);
+    }
+    pending.set(key,item);
+  }
   function enqueueProviderRetry(view, page, err, previous, deeper = false) {
     const now = Date.now(), attempt = (previous?.attempt || 0) + 1;
     const expires = previous?.expires || now + 26 * 3600000;
-    if (attempt > 3 || !Number.isFinite(err.readyAt) || err.readyAt >= expires) return false;
-    if (pending.size >= 30) pending.delete(pending.keys().next().value);
-    pending.set(pendingKey(view.id,deeper), {id:view.id,page,title:view.title,deeper,attempt,
-      comments:err.comments,readyAt:err.readyAt,expires,providerWait:true});
-    return true;
+    const item = {id:view.id,page,title:view.title,deeper,attempt,
+      comments:err.comments,readyAt:err.readyAt,expires,providerWait:true,manual:previous?.manual === true};
+    if (attempt > 3 || !Number.isFinite(err.readyAt) || err.readyAt >= expires) offerRetry(item);
+    else putPending(item);
   }
-  function queuedMessage(item) {
-    if (!item?.providerWait) return 'Comment recap will retry when onscreen.';
-    if (item.readyAt - Date.now() < 60000) return 'Free recap services are busy. Retrying automatically.';
-    const at = new Intl.DateTimeFormat(undefined,{hour:'numeric',minute:'2-digit'}).format(new Date(item.readyAt));
-    return 'Free recap services are busy. Queued to retry around ' + at + '.';
+  function retryRecap(view, deeper = false) {
+    const key = pendingKey(view.id,deeper), job = retryable.get(key);
+    if (!job) return false;
+    if (navigating || pause || !autoEnabled() || !getKey() || !liveView(view) || job.page !== location.href || job.title !== view.title ||
+        inFlight.has(view.id) || pending.has(key)) return true;
+    if (cache(view.id,deeper ? DEEP_CACHE : CACHE)) return false;
+    retryable.delete(key);
+    const now = Date.now();
+    putPending({...job,manual:true,attempt:0,readyAt:now,expires:now + 26*3600000});
+    status(view.id);
+    scheduleRecovery();
+    return true;
   }
   function askBackup(key, prompt, count, model) {
     return new Promise((resolve,reject) => {
@@ -946,6 +973,7 @@
     clearTimeout(pendingTimer);
     pendingTimer = undefined;
     pending.clear();
+    retryable.clear();
   }
   function scheduleRecovery() {
     if (!canAuto() || deepWaiting.size || !pending.size || inFlight.size >= MAX_VIDEOS) return;
@@ -961,7 +989,14 @@
     let wake = Infinity;
     for (const [queueId, item] of pending) {
       const id = item.id || queueId;
-      if (item.page !== page || now > item.expires || cache(id,item.deeper ? DEEP_CACHE : CACHE)) { pending.delete(queueId); status(id); continue; }
+      if (item.page !== page || cache(id,item.deeper ? DEEP_CACHE : CACHE)) { pending.delete(queueId); status(id); continue; }
+      if (now >= item.expires) {
+        pending.delete(queueId);
+        if (item.providerWait) offerRetry(item);
+        status(id);
+        continue;
+      }
+      wake = Math.min(wake,item.expires);
       if (inFlight.has(id)) continue;
       const candidate = [...(listeners.get(id)?.views || [])].find(v => v.title === item.title && inViewport(v));
       if (!candidate) continue;
@@ -991,12 +1026,14 @@
       if (level === detailLevel() && key === getKey() && autoEnabled() && liveView(view) && location.href === page && !navigating) {
         saveRecap(CACHE, id, value, level);
         errors.delete(id);
+        retryable.delete(id);
         pending.delete(id);
       }
     } catch (err) {
       if (err?.kind === 'canceled' || level !== detailLevel() || key !== getKey() || page !== location.href || navigating) return;
       if (err?.kind === 'provider-wait') {
-        if (!enqueueProviderRetry(view,page,err,fallback)) errors.set(id,'Free recap services are still busy. Reopen the video to try again.');
+        errors.delete(id);
+        enqueueProviderRetry(view,page,err,fallback);
       } else if (err?.kind === 'rate') {
         if (retry) {
           pause ||= 'Gemini’s per-minute limit is still busy (429). Resume from the userscript menu later.';
@@ -1014,9 +1051,8 @@
         } else {
           errors.set(id, message);
           if (!retry && !fallback && ['unavailable','timeout'].includes(err?.kind)) {
-            if (pending.size >= 30) pending.delete(pending.keys().next().value);
             const now = Date.now();
-            pending.set(id,{page,title,comments:err.comments,readyAt:now + 8000,expires:now + 5*60000});
+            putPending({id,page,title,comments:err.comments,readyAt:now + 8000,expires:now + 5*60000});
           }
         }
       }
@@ -1035,19 +1071,18 @@
       level === detailLevel() && key === getKey() && !!key && autoEnabled() && !navigating;
     if (!current() || inFlight.has(id) || deepWaiting.has(id) || (!previous && pending.has(pendingKey(id,true)))) return;
     view.deepNote = '';
+    const expanded = cache(id, DEEP_CACHE);
     if (view.expanded) {
       setExpanded(view,false);
-      status(id);
-      return;
+      if (expanded) { status(id); return; }
     }
-    const expanded = cache(id, DEEP_CACHE);
     if (expanded) {
       setExpanded(view,true);
       status(id);
       return;
     }
     if (deepWaiting.size >= 8) {
-      view.deepNote = 'Too many deeper recaps queued. Try again when one finishes.';
+      offerRetry({id,page,title:view.title,deeper:true,comments:previous?.comments,providerWait:true});
       status(id);
       return;
     }
@@ -1058,7 +1093,10 @@
     try {
       while (current()) {
         if (pause) { view.deepNote = pause; return; }
-        if (Date.now() >= expires) { view.deepNote = 'The deeper recap timed out while waiting for a free request slot.'; return; }
+        if (Date.now() >= expires) {
+          offerRetry({id,page,title:view.title,deeper:true,comments:previous?.comments,providerWait:true});
+          return;
+        }
         trimWindow(starts);
         if (deepWaiting.values().next().value === id && inFlight.size < MAX_VIDEOS &&
             starts.length < TOTAL_PER_WINDOW && !cooldownUntil) break;
@@ -1073,11 +1111,11 @@
       const value = await request(view,key,page,previous,true,level);
       if (!current()) return;
       saveRecap(DEEP_CACHE,id,value,level);
+      retryable.delete(pendingKey(id,true));
       setExpanded(view,true);
     } catch (err) {
       if (current() && err?.kind === 'provider-wait') {
-        view.deepNote = enqueueProviderRetry(view,page,err,previous,true) ? '' :
-          'Free recap services are still busy. Use Recap more comments to try again later.';
+        enqueueProviderRetry(view,page,err,previous,true);
       } else if (current() && err?.kind !== 'canceled') {
         view.deepNote = err?.kind === 'ungrounded' ? 'No concrete takeaways in the next comments.' :
           err?.message || 'Could not load a deeper recap.';
@@ -1135,7 +1173,7 @@
         if (!isLoaded(view) || !liveView(view)) continue;
         hasLoaded = true;
         if (recovering && !rateLimited.has(view.id)) continue;
-        if (!withinShortShelf(view) || !nearViewport(view) || inFlight.has(view.id) || pending.has(view.id) || cache(view.id) || errors.has(view.id)) continue;
+        if (!withinShortShelf(view) || !nearViewport(view) || inFlight.has(view.id) || pending.has(view.id) || cache(view.id) || errors.has(view.id) || retryable.has(view.id)) continue;
         if (!ids.has(view.id)) ids.set(view.id, view);
         if (ids.size > slots) break;
       }
@@ -1232,7 +1270,7 @@
     button.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
-      if (event.isTrusted) enableWithConsent();
+      if (event.isTrusted && !retryRecap(view)) enableWithConsent();
     });
     const deepButton = node('button','yat-button yat-deeper','Recap more comments');
     const deepSection = node('div','yat-next');
@@ -1266,7 +1304,7 @@
     deepButton.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
-      if (event.isTrusted) void runDeeper(view);
+      if (event.isTrusted && ((view.expanded && cache(view.id,DEEP_CACHE)) || !retryRecap(view,true))) void runDeeper(view);
     });
     if (detailSelect) box.append(detailSelect);
     box.append(modelButton,label,body,deepSection,button,deepButton,note);
