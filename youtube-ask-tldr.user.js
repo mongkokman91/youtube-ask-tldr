@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.25
+// @version      0.3.26
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,18 +47,22 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.25';
+  const SCRIPT_VERSION = '0.3.26';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 45000;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map();
   let videoFlight = null, videoWaitUntil = 0, videoWaitMessage = '';
+  const DETAIL = PREFIX + 'detail-level-v2'; // Start at Short; remember subsequent explicit choices.
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
   const LEVELS = {
     short: {label:'Short',guide:'Usually one or two tight bullets, around 25–45 words total in English. Keep the single best fact or practical tip and its essential caveat.'},
     balanced: {label:'Balanced',guide:'Usually two or three short bullets, around 45–75 words total in English. One extra short point is fine if a distinct detail earns its place.'},
     detailed: {label:'Detailed',guide:'Usually three to five short bullets, around 80–130 words total in English. Include distinct examples, caveats and interesting trivia when supported.'}
   };
-  function detailLevel() { return 'short'; }
+  function detailLevel() {
+    const v = GM_getValue(DETAIL,'short');
+    return Object.hasOwn(LEVELS,v) ? v : 'short';
+  }
   function forceFlashLite() { return GM_getValue(MODEL_MODE,'auto') === 'lite'; }
   function toggleRecapModel() {
     GM_setValue(MODEL_MODE,forceFlashLite() ? 'auto' : 'lite');
@@ -602,8 +606,8 @@
     } catch { return ''; }
     return getKey() === key ? key : '';
   }
-  function cache(id, namespace = CACHE, level = detailLevel()) {
-    const record = GM_getValue(recapNamespace(namespace,level) + id, null);
+  function cache(id, namespace = CACHE) {
+    const record = GM_getValue(recapNamespace(namespace) + id, null);
     return record?.id === id && typeof record.text === 'string' && Number.isInteger(record.count) && record.count > 0 && Date.now() - record.at < 24*60*60*1000 ? record : null;
   }
   function saveRecap(namespace, id, value, level = detailLevel()) {
@@ -639,8 +643,7 @@
   function status(id, first = firstUncachedView()) {
     for (const view of listeners.get(id)?.views || []) {
       const expanded = view.expanded ? cache(id, DEEP_CACHE) : null;
-      const brief = cache(id);
-      const cached = view.activeDetail ? cache(id,CACHE,view.activeDetail) || brief : brief;
+      const cached = cache(id);
       if (!liveView(view)) { view.box.hidden = true; continue; }
       const savedSummary = cached ? takeawayText(cached.text) : '';
       const oldThin = thinRecapText(savedSummary);
@@ -649,8 +652,7 @@
       const setup = !summary && view === first && (!enabled || !key);
       renderRecapBody(view.body,summary,view.mobileFeed);
       view.body.hidden = !summary;
-      const heading = cached && cached !== brief ? LEVELS[view.activeDetail].label + ' comment recap' : 'Comment recap';
-      view.label.textContent = summary ? recapLabel(heading,cached) : '';
+      view.label.textContent = summary ? recapLabel('Comment recap',cached) : '';
       view.label.hidden = !summary;
       const savedExtra = expanded ? takeawayText(expanded.text) : '';
       const extraText = thinRecapText(savedExtra) ? '' : savedExtra;
@@ -658,15 +660,7 @@
       view.deepLabel.textContent = extraText ? recapLabel('Next comments',expanded) : '';
       renderRecapBody(view.deepBody,extraText,view.mobileFeed);
       view.deepButton.setAttribute('aria-expanded', String(!!extraText));
-      const hasBrief = brief && !thinRecapText(takeawayText(brief.text)) && !!takeawayText(brief.text);
-      view.detailToggle.hidden = !hasBrief;
-      view.detailToggle.setAttribute('aria-expanded',String(!!hasBrief && view.detailOpen));
-      view.detailControls.hidden = !hasBrief || !view.detailOpen;
-      for (const [level,button] of view.detailButtons) {
-        button.setAttribute('aria-pressed',String((view.activeDetail || 'short') === level));
-        button.disabled = !!view.detailBusy || (level !== 'short' && !cache(id,CACHE,level) && (!enabled || !key));
-      }
-      view.detailNote.textContent = view.detailBusy ? 'Recapping…' : view.detailMessage || '';
+      if (view.detailSelect) view.detailSelect.value = detailLevel();
       if (view.modelButton) {
         const lite = forceFlashLite();
         view.modelButton.hidden = !summary && !extraText && !setup && !(view.watch && enabled && key);
@@ -1145,8 +1139,8 @@
     });
   }
 
-  async function request(view,key,page,recoveryItem=null,deeper=false,level=detailLevel(),explicitDetail=false) {
-    const current = () => (explicitDetail || level === detailLevel()) && (!deeper || view.box?.isConnected) && liveView(view) && location.href === page && key === getKey() && autoEnabled() && !navigating;
+  async function request(view,key,page,recoveryItem=null,deeper=false,level=detailLevel()) {
+    const current = () => level === detailLevel() && (!deeper || view.box?.isConnected) && liveView(view) && location.href === page && key === getKey() && autoEnabled() && !navigating;
     if (!current()) throw error('Comment recap canceled for this page.','canceled');
     const liteOnly = forceFlashLite();
     const backupKey = liteOnly ? '' : getBackupKey();
@@ -1525,47 +1519,20 @@
     }
   }
 
-  async function showRecapDetail(view,level) {
-    if (!Object.hasOwn(LEVELS,level) || view.detailBusy || !liveView(view) || !cache(view.id)) return;
-    const {id} = view;
-    view.detailMessage = '';
-    if (level === 'short' || cache(id,CACHE,level)) {
-      view.activeDetail = level;
-      status(id);
-      return;
+  function refreshDetail() {
+    resetPending();
+    errors.clear();
+    for (const view of seen.values()) {
+      view.deepNote = '';
+      view.scanExhausted = false;
     }
-    const key = getKey(), page = location.href;
-    const current = () => view.box.isConnected && liveView(view) && location.href === page &&
-      !!key && getKey() === key && autoEnabled() && !navigating;
-    if (!current()) return;
-    trimWindow(starts);
-    if (pause || cooldownUntil || inFlight.has(id) || deepWaiting.has(id) ||
-        inFlight.size >= MAX_VIDEOS || starts.length >= TOTAL_PER_WINDOW) {
-      view.detailMessage = 'Recaps are busy. Try again shortly.';
-      status(id);
-      return;
-    }
-    inFlight.add(id);
-    view.detailBusy = true;
-    status(id);
-    try {
-      const value = await request(view,key,page,null,false,level,true);
-      if (!current()) return;
-      saveRecap(CACHE,id,value,level);
-      if (view.detailOpen) view.activeDetail = level;
-    } catch (err) {
-      if (!current() || err?.kind === 'canceled') return;
-      view.detailMessage = err?.kind === 'ungrounded' ? 'No additional grounded details.' :
-        err?.kind === 'provider-wait' || err?.kind === 'rate' || err?.kind === 'daily' ?
-          'Recaps are busy. Try again shortly.' : 'Could not expand this recap. Try again.';
-      if (err?.kind === 'rate' && !pause) cooldown(err.delay,page);
-    } finally {
-      view.detailBusy = false;
-      inFlight.delete(id);
-      status(id);
-      scheduleAuto();
-      scheduleRecovery();
-    }
+    if (canAuto()) { resumeWave = true; scheduleAuto(); }
+    refresh();
+  }
+  function setDetail(level) {
+    if (!Object.hasOwn(LEVELS,level) || level === detailLevel()) return;
+    GM_setValue(DETAIL,level);
+    refreshDetail();
   }
   function mobileFeedRecapRow(card, parent) {
     if (location.hostname !== 'm.youtube.com') return null;
@@ -1605,39 +1572,20 @@
     deepSection.append(deepLabel, deepBody);
     deepButton.type = 'button';
     deepButton.hidden = true;
-    const detailToggle = node('button','yat-button yat-expand','Expand');
-    detailToggle.type = 'button';
-    detailToggle.hidden = true;
-    detailToggle.setAttribute('aria-expanded','false');
-    const detailControls = node('div','yat-detail-choices'), detailNote = node('span','yat-note');
-    detailControls.hidden = true;
-    detailControls.setAttribute('role','group');
-    detailControls.setAttribute('aria-label','Comment recap length');
-    detailNote.setAttribute('role','status');
-    const detailButtons = Object.entries(LEVELS).map(([level,preset]) => {
-      const choice = node('button','yat-button',preset.label);
-      choice.type = 'button';
-      choice.addEventListener('click',event => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.isTrusted && view.detailOpen) void showRecapDetail(view,level);
-      });
-      detailControls.append(choice);
-      return [level,choice];
-    });
-    detailControls.append(detailNote);
-    detailToggle.addEventListener('click',event => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!event.isTrusted) return;
-      view.detailOpen = !view.detailOpen;
-      detailToggle.textContent = view.detailOpen ? 'Collapse' : 'Expand';
-      if (!view.detailOpen) {
-        view.activeDetail = 'short';
-        view.detailMessage = '';
+    let detailSelect;
+    if (watch) {
+      detailSelect = node('select','yat-detail');
+      detailSelect.setAttribute('aria-label','Recap detail');
+      for (const [value,preset] of Object.entries(LEVELS)) {
+        const option = node('option','',preset.label);
+        option.value = value;
+        detailSelect.append(option);
       }
-      status(view.id);
-    });
+      detailSelect.value = detailLevel();
+      detailSelect.addEventListener('change',event => {
+        if (event.isTrusted) setDetail(detailSelect.value);
+      });
+    }
     const modelButton = node('button','yat-button yat-model','Hydrogen first');
     modelButton.type = 'button';
     modelButton.addEventListener('click',event => {
@@ -1652,7 +1600,7 @@
     videoButton.type = 'button';
     videoNote.setAttribute('role','status');
     videoSection.append(videoButton,videoLabel,videoBody,videoNote);
-    const view = { id, card, box, label, body, button, deepButton, deepSection, deepLabel, deepBody, note, short, title, watch, mobileFeed:Boolean(mobileRow), detailToggle, detailControls, detailButtons, detailNote, modelButton, videoSection, videoButton, videoLabel, videoBody, videoNote, expanded:openExtra.has(id) };
+    const view = { id, card, box, label, body, button, deepButton, deepSection, deepLabel, deepBody, note, short, title, watch, mobileFeed:Boolean(mobileRow), detailSelect, modelButton, videoSection, videoButton, videoLabel, videoBody, videoNote, expanded:openExtra.has(id) };
     videoButton.addEventListener('click',event => {
       event.preventDefault();
       event.stopPropagation();
@@ -1663,7 +1611,8 @@
       event.stopPropagation();
       if (event.isTrusted && ((view.expanded && cache(view.id,DEEP_CACHE)) || !retryRecap(view,true))) void runDeeper(view);
     });
-    box.append(modelButton,label,body,detailToggle,detailControls,deepSection,button,deepButton,note,videoSection);
+    if (detailSelect) box.append(detailSelect);
+    box.append(modelButton,label,body,deepSection,button,deepButton,note,videoSection);
     let record = listeners.get(id);
     if (!record) {
       const handles = Object.keys(LEVELS).map(level => GM_addValueChangeListener(recapNamespace(CACHE,level) + id, () => status(id)));
@@ -1818,6 +1767,8 @@
     if (scanTimer) return;
     scanTimer = setTimeout(() => { scanTimer = undefined; scan(); }, 160);
   }
+  for (const [level,preset] of Object.entries(LEVELS)) GM_registerMenuCommand('Recap detail: ' + preset.label, () => setDetail(level));
+  GM_addValueChangeListener(DETAIL,(_name,_old,_new,remote) => { if (remote) refreshDetail(); });
   GM_addValueChangeListener(MODEL_MODE,(_name,_old,_new,remote) => { if (remote) refresh(); });
   GM_registerMenuCommand('Enable free model backups / set OpenRouter key', () => {
     if (!window.confirm('Send the already-cleaned public comments to OpenRouter’s Qwen or Gemma provider only if Gemini cannot serve the recap? No paid models will be requested.')) return;
@@ -1891,10 +1842,7 @@
     '.yat-deeper{margin-top:4px}',
     '.yat-model{float:inline-end;margin:0 0 3px 6px;padding:3px 7px;min-block-size:24px;font-size:11px}',
     '.yat-watch{margin:8px 0;display:flow-root}',
-    '.yat-expand,.yat-detail-choices{margin-block-start:4px}',
-    '.yat-detail-choices>button{margin-inline-end:4px}',
-    '.yat-detail-choices>button[aria-pressed=true]{text-decoration:underline}',
-    '.yat-detail-choices>.yat-note:empty{display:none}',
+    '.yat-detail{float:inline-end;margin:0 0 3px 8px;padding:1px 4px;font:inherit;color:inherit;background:transparent;border:1px solid #80868b88;border-radius:5px;max-width:45%}',
     '.yat-next{margin-top:7px;padding-top:5px;border-top:1px solid #80868b66}',
     '.yat-video-recap{clear:both;margin-top:5px}',
     '.yat-video-recap:has(.yat-video-paragraph:not([hidden])){border-block-start:1px solid #80868b55;padding-block-start:5px}',
