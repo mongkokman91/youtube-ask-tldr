@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.26
+// @version      0.3.27
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -47,10 +47,12 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.26';
+  const SCRIPT_VERSION = '0.3.27';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 45000;
   const VIDEO_RECAP_TTL = 24*3600000;
-  const videoNotes = new Map();
+  const videoNotes = new Map(), autoShortAttempts = new Set();
+  const SHORT_RECAP_SETTLE_MS = 1800, SHORT_RECAP_MIN_GAP_MS = 20000;
+  let shortRecapTimer, lastShortAuto = -Infinity;
   let videoFlight = null, videoWaitUntil = 0, videoWaitMessage = '';
   const DETAIL = PREFIX + 'detail-level-v2'; // Start at Short; remember subsequent explicit choices.
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
@@ -850,12 +852,12 @@
   }
   function renderVideoRecap(view,first,key) {
     const language = videoLanguage(), address = videoRecapStorageKey(view.id,language);
-    const record = !view.short ? cachedVideoRecap(view.id,language) : null;
+    const record = cachedVideoRecap(view.id,language);
     const busy = videoFlight === address, note = videoNotes.get(address) || '';
-    view.videoSection.hidden = view.short || !(record || key || view.watch || view === first);
-    view.videoButton.hidden = Boolean(record);
+    view.videoSection.hidden = view.short ? !(record || busy || note) : !(record || key || view.watch || view === first);
+    view.videoButton.hidden = Boolean(record) || (view.short && !busy && !note);
     view.videoButton.disabled = busy;
-    view.videoButton.textContent = busy ? 'Recapping video…' : key ? 'Recap video' : 'Set key to recap video';
+    view.videoButton.textContent = busy ? 'Recapping video…' : key ? (view.short ? 'Retry video recap' : 'Recap video') : 'Set key to recap video';
     view.videoLabel.textContent = record ? 'Video recap · Written by ' + RECAP_WRITERS[record.provider] : '';
     view.videoLabel.hidden = !record;
     view.videoBody.textContent = record?.text || '';
@@ -863,7 +865,7 @@
     view.videoNote.textContent = record || busy ? '' : note;
     view.videoNote.hidden = !view.videoNote.textContent;
   }
-  async function verifiedPublicVideo(id,current) {
+  async function verifiedPublicVideo(id,current,shortOnly=false) {
     const host = location.hostname;
     if (!/^[\w-]{11}$/.test(id) || location.protocol !== 'https:' ||
         !['m.youtube.com','www.youtube.com'].includes(host) || !current())
@@ -885,6 +887,8 @@
         details.isLive === true || meta.liveBroadcastDetails?.isLiveNow === true)
       throw error('Couldn’t verify this as a playable public video.','video-verification');
     const seconds = Number(details.lengthSeconds || meta.lengthSeconds);
+    if (shortOnly && (!Number.isFinite(seconds) || seconds <= 0 || seconds > 180))
+      throw error('Couldn’t verify this as a public Short under three minutes.','video-verification');
     if (Number.isFinite(seconds) && seconds > 8*3600)
       throw error('This video exceeds the Free Tier’s video limit.','video-quota');
     const canonical = new URL('https://www.youtube.com/watch');
@@ -952,23 +956,68 @@
       } catch { fail('Couldn’t start the video recap.','video-unavailable'); }
     });
   }
-  async function runVideoRecap(view,event) {
-    if (!event?.isTrusted || view.short || !view.box?.isConnected || !liveView(view) || navigating) return;
+  function visibleShort(view) {
+    if (!view?.short || view.watch || !view.box?.isConnected || !isLoaded(view) ||
+        !withinShortShelf(view) || !liveView(view)) return false;
+    const r = view.card.getBoundingClientRect();
+    const width = Math.min(r.right,window.innerWidth) - Math.max(r.left,0);
+    const height = Math.min(r.bottom,window.innerHeight) - Math.max(r.top,0);
+    return width >= 0.7 * Math.min(window.innerWidth,r.width) &&
+      height >= 0.7 * Math.min(window.innerHeight,r.height) && width > 0 && height > 0;
+  }
+  function canAutoShort() {
+    return !document.hidden && !navigating && location.pathname !== '/watch' &&
+      autoEnabled() && !!getKey() && !videoFlight && Date.now() >= videoWaitUntil;
+  }
+  function scheduleShortVideoRecap() {
+    clearTimeout(shortRecapTimer);
+    if (!canAutoShort()) return;
+    const page = location.href;
+    shortRecapTimer = setTimeout(() => {
+      if (!canAutoShort() || location.href !== page ||
+          Date.now() - lastShortAuto < SHORT_RECAP_MIN_GAP_MS) return;
+      const language = videoLanguage();
+      const view = [...seen.values()].find(v => visibleShort(v) && !cachedVideoRecap(v.id,language) &&
+        !autoShortAttempts.has(videoRecapStorageKey(v.id,language)));
+      if (!view) return;
+      const address = videoRecapStorageKey(view.id,language);
+      if (autoShortAttempts.size >= 120) autoShortAttempts.delete(autoShortAttempts.values().next().value);
+      autoShortAttempts.add(address);
+      lastShortAuto = Date.now();
+      void runVideoRecap(view,null,true);
+    },SHORT_RECAP_SETTLE_MS);
+  }
+  async function runVideoRecap(view,event,automatic=false) {
+    if (automatic ? !canAutoShort() || !visibleShort(view) : !event?.isTrusted) return;
+    if (!view.box?.isConnected || !liveView(view) || navigating) return;
     const {id} = view, page = location.href, language = videoLanguage(), address = videoRecapStorageKey(id,language);
     if (cachedVideoRecap(id,language) || videoFlight === address) return;
     if (videoFlight) { setVideoNote(address,'Finish the other video recap first.'); status(id); return; }
-    const key = getKey() || setKey();
+    const key = getKey() || (!automatic && setKey());
     if (!key) return;
     if (Date.now() < videoWaitUntil) { setVideoNote(address,videoWaitMessage); status(id); return; }
     const current = () => view.box.isConnected && !navigating && location.href === page &&
       key === getKey() && videoLanguage() === language && liveView(view);
-    if (!current()) return;
+    const canStartModel = () => current() && (!automatic || (!document.hidden && autoEnabled() && visibleShort(view)));
+    if (!canStartModel()) return;
     videoFlight = address;
     setVideoNote(address,'');
     status(id);
     try {
-      const uri = await verifiedPublicVideo(id,current);
-      if (!current()) return;
+      const uri = await verifiedPublicVideo(id,canStartModel,view.short);
+      if (!canStartModel()) return;
+      if (automatic) {
+        const now = Date.now();
+        trimWindow(starts);
+        const lite = forceFlashLite();
+        if (starts.length >= TOTAL_PER_WINDOW ||
+            (lite ? geminiAvailableAt(now) : hydrogenAvailableAt(now)) > now) {
+          autoShortAttempts.delete(address);
+          return;
+        }
+        starts.push(now);
+        if (!lite) hydrogenStarts.push(now);
+      }
       const recap = await askVideoGemini(key,uri,language);
       if (current()) saveVideoRecap(id,language,recap);
     } catch (err) {
@@ -1485,6 +1534,7 @@
       shelfPositions.set(target, offset);
     }
     if (!recentGesture) return;
+    scheduleShortVideoRecap();
     scheduleRecovery();
     if (!down && !sideways) return;
     scrollPermit = Date.now() + 7000;
@@ -1868,6 +1918,7 @@
   }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content','title','aria-label','content-type','video-id']});
   document.addEventListener('yt-navigate-start', () => {
     navigating = true;
+    clearTimeout(shortRecapTimer);
     clearVideoFeedGate();
     resetPending();
     cancelBudgetWake();
