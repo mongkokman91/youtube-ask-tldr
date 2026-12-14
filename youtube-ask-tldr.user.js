@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.36
+// @version      0.3.37
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.36';
+  const SCRIPT_VERSION = '0.3.37';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 14000, VIDEO_DEADLINE_MS = 28000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -405,8 +405,12 @@
     const data = initialObject(html, 'ytInitialData');
     const player = initialObject(html, 'ytInitialPlayerResponse');
     const actual = player?.videoDetails?.videoId || data?.currentVideoEndpoint?.watchEndpoint?.videoId;
+    const unlisted = player?.microformat?.playerMicroformatRenderer?.isUnlisted;
+    const privateVideo = player?.videoDetails?.isPrivate;
+    const fromHistory = location.pathname === '/feed/history';
     if (actual !== id || (player?.playabilityStatus?.status && player.playabilityStatus.status !== 'OK') ||
-        player?.videoDetails?.isPrivate || player?.microformat?.playerMicroformatRenderer?.isUnlisted)
+        privateVideo === true || unlisted === true ||
+        (fromHistory && (privateVideo !== false || unlisted !== false || player?.playabilityStatus?.status !== 'OK')))
       throw error('Public comments could not be verified for this video.');
     const cfg = ytConfig(html), src = cfg.INNERTUBE_CONTEXT?.client || {};
     const clientName = /^(WEB|MWEB)$/.test(src.clientName || '') ? src.clientName : location.hostname === 'm.youtube.com' ? 'MWEB' : 'WEB';
@@ -1515,7 +1519,7 @@
       }
       wake = Math.min(wake,item.expires);
       if (inFlight.has(id)) continue;
-      const candidate = [...(listeners.get(id)?.views || [])].find(v => v.title === item.title && inViewport(v));
+      const candidate = [...(listeners.get(id)?.views || [])].find(v => v.title === item.title && (isRecapList() ? isLoaded(v) && liveView(v) : inViewport(v)));
       if (!candidate) continue;
       const readyAt = Math.max(item.readyAt,budgetAt);
       if (readyAt > now) { wake = Math.min(wake, readyAt); continue; }
@@ -1665,6 +1669,9 @@
     }
     return true;
   }
+  function isRecapList() {
+    return location.pathname !== '/watch' && !/^\/shorts(?:\/|$)/.test(location.pathname);
+  }
   function nearViewport(view) {
     const {top, bottom} = view.card.getBoundingClientRect();
     return bottom > 0 && top < window.innerHeight * 1.5;
@@ -1672,7 +1679,7 @@
   function scheduleAuto() {
     if (autoTimer || deepWaiting.size || !canAuto()) return;
     const page = location.href;
-    if (batchPage === page && !firstWave && !resumeWave && !recovery && Date.now() > scrollPermit) return;
+    if (!isRecapList() && batchPage === page && !firstWave && !resumeWave && !recovery && Date.now() > scrollPermit) return;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
       if (!canAuto() || deepWaiting.size) return;
@@ -1681,8 +1688,8 @@
       if (recovery && limitedPage !== page) clearCooldown();
       const recovering = recovery;
       if (recovering && inFlight.size) return;
-      const initial = firstWave && !recovering;
-      if (!initial && !resumeWave && !recovering && Date.now() > scrollPermit) return;
+      const entireList = isRecapList(), initial = firstWave && !recovering;
+      if (!entireList && !initial && !resumeWave && !recovering && Date.now() > scrollPermit) return;
       if (inFlight.size >= MAX_VIDEOS) return;
       const slots = Math.min(normalSlots(), MAX_VIDEOS - inFlight.size, recovering ? 3 : MAX_VIDEOS);
       const key = getKey(), ids = new Map();
@@ -1691,7 +1698,8 @@
         if (!isLoaded(view) || !liveView(view)) continue;
         hasLoaded = true;
         if (recovering && !rateLimited.has(view.id)) continue;
-        if (!withinShortShelf(view) || !nearViewport(view) || inFlight.has(view.id) || pending.has(view.id) || cache(view.id) || errors.has(view.id) || retryable.has(view.id)) continue;
+        if ((!entireList && (!withinShortShelf(view) || !nearViewport(view))) ||
+            inFlight.has(view.id) || pending.has(view.id) || cache(view.id) || errors.has(view.id) || retryable.has(view.id)) continue;
         if (!ids.has(view.id)) ids.set(view.id, view);
         if (ids.size > slots) break;
       }
@@ -1703,7 +1711,7 @@
         const gestureWave = !initial && !recovering;
         scrollPermit = 0;
         gestureAt = 0;
-        resumeWave = gestureWave && hasMore;
+        resumeWave = (entireList || gestureWave) && hasMore;
         for (const media of [...ids.values()].slice(0, slots)) void run(media,key,recovering);
         if (resumeWave) scheduleAuto();
       }
@@ -1918,7 +1926,7 @@
       status(id);
       void runVideoRecap(view,event);
     });
-    const commentDetail = !watch && location.pathname === '/' ?
+    const commentDetail = !watch && isRecapList() ?
       makeDetailGroup('Comment recap detail',level=>void chooseFeedCommentLevel(view,level)) : null;
     const commentDetailStatus = node('span','yat-note');
     commentDetailStatus.setAttribute('role','status');
