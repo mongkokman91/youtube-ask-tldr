@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.37
+// @version      0.3.38
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.37';
+  const SCRIPT_VERSION = '0.3.38';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 14000, VIDEO_DEADLINE_MS = 28000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -134,7 +134,8 @@
     return typeof key === 'string' && /^sk-or-[a-zA-Z0-9_-]{12,180}$/.test(key) ? key : '';
   }
   const seen = new Map(), listeners = new Map(), errors = new Map();
-  const inFlight = new Set(), deepWaiting = new Set();
+  const inFlight = new Set(), deepWaiting = new Set(), detailWaiting = new Map();
+  const foregroundDetailReady = () => [...detailWaiting].some(([job,at])=>job.current() && at <= Date.now());
   let batchPage = '', firstWave = true, scrollPermit = 0, gestureAt = 0, resumeWave = false;
   let scrollTop = window.scrollY;
   let pause = '', navigating = false, scanTimer, autoTimer;
@@ -493,7 +494,7 @@
       recentFirstBatches.delete(id);
       const canScan = Boolean(first.next && first.next !== token) ||
         first.rows.some(r => !rows.has(r.id) && !texts.has(r.text));
-      recentFirstBatches.set(id,{token,clientKey,first:{...first,rows:first.rows.slice(0,DEEP_SAMPLE)},canScan,at:Date.now()});
+      recentFirstBatches.set(id,{token,clientKey,first:{...first,rows:first.rows.slice(0,DEEP_SAMPLE)},comments:[...rows.values()],canScan,at:Date.now()});
       if (recentFirstBatches.size > 32) recentFirstBatches.delete(recentFirstBatches.keys().next().value);
     }
     if (!deeper) {
@@ -773,7 +774,7 @@
         updateDetailGroup(view.commentDetail,level);
         if (cached && level !== 'short' && !selected) view.label.textContent += ' · Short';
         view.commentDetailStatus.textContent = !selected && level !== 'short' ?
-          (view.commentDetailJob ? 'Loading ' + LEVELS[level].label + ' comments…' : view.commentDetailError || '') : '';
+          (view.commentDetailJob ? (view.commentDetailJob.active ? 'Loading ' : 'Queued: ') + LEVELS[level].label + ' comments…' : view.commentDetailError || '') : '';
         view.commentDetailStatus.hidden = !view.commentDetailStatus.textContent;
       }
       const savedExtra = expanded ? takeawayText(expanded.text) : '';
@@ -1677,12 +1678,12 @@
     return bottom > 0 && top < window.innerHeight * 1.5;
   }
   function scheduleAuto() {
-    if (autoTimer || deepWaiting.size || !canAuto()) return;
+    if (autoTimer || deepWaiting.size || foregroundDetailReady() || !canAuto()) return;
     const page = location.href;
     if (!isRecapList() && batchPage === page && !firstWave && !resumeWave && !recovery && Date.now() > scrollPermit) return;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
-      if (!canAuto() || deepWaiting.size) return;
+      if (!canAuto() || deepWaiting.size || foregroundDetailReady()) return;
       if (page !== location.href) { scheduleAuto(); return; }
       if (batchPage !== page) { cancelBudgetWake(); batchPage = page; firstWave = true; scrollPermit = 0; }
       if (recovery && limitedPage !== page) clearCooldown();
@@ -1824,34 +1825,64 @@
     }
     if (view.commentDetailJob?.level === level) return;
     if (!key || !autoEnabled() || !liveView(view) || navigating) { status(id); return; }
-    const job = {level};
+    const job = {level,active:false};
     view.commentDetailJob = job;
     const selected = () => view.commentDetailJob === job ? view.commentLevel : null;
     const current = () => selected() === level && page === location.href && key === getKey() && !navigating && liveView(view);
+    job.current = current;
+    detailWaiting.set(job,Date.now());
     status(id);
-    let active = false;
+    const giveUpAt = Date.now() + 85000;
+    const recent = recentFirstBatches.get(id);
+    let sample = recent && Date.now() - recent.at < 300000 ? recent.comments : null;
+    let readyAt = Date.now();
     try {
-      const giveUpAt = Date.now() + 10000;
-      while (current()) {
-        trimWindow(starts);
-        if (starts.length < TOTAL_PER_WINDOW && inFlight.size < MAX_VIDEOS && !inFlight.has(id) && !pause && !cooldownUntil) break;
-        if (pause || Date.now() >= giveUpAt) throw error('Comment recaps are busy. Tap your detail level to retry.');
-        await new Promise(resolve=>setTimeout(resolve,250));
+      for (let attempt = 0; attempt < 2 && current(); attempt++) {
+        detailWaiting.set(job,readyAt);
+        while (current()) {
+          trimWindow(starts);
+          const earlier = [...detailWaiting].find(([candidate,at])=>candidate.current() && at <= Date.now())?.[0];
+          if (earlier === job && starts.length < TOTAL_PER_WINDOW && inFlight.size < MAX_VIDEOS &&
+              !inFlight.has(id) && !pause && !cooldownUntil) break;
+          if (pause || Date.now() >= giveUpAt) throw error('The free comment recap is busy. Tap the detail level to retry.','detail-busy');
+          await new Promise(resolve=>setTimeout(resolve,300));
+        }
+        if (!current() || cache(id,CACHE,level)) return;
+        detailWaiting.delete(job);
+        inFlight.add(id);
+        job.active = true;
+        status(id);
+        try {
+          const value = await request(view,key,page,sample ? {comments:sample} : null,false,level,selected);
+          if (current()) saveRecap(CACHE,id,value,level);
+          return;
+        } catch (err) {
+          if (!current()) return;
+          if (attempt === 0 && ['provider-wait','timeout','unavailable'].includes(err?.kind)) {
+            sample = err.comments || sample;
+            readyAt = Math.max(Date.now() + 2000,err.readyAt || 0);
+            if (readyAt < giveUpAt) continue;
+            throw error('The free comment recap is busy. Tap the detail level to retry.','detail-busy');
+          }
+          throw err;
+        } finally {
+          job.active = false;
+          inFlight.delete(id);
+          status(id);
+          scheduleAuto();
+        }
       }
-      if (!current()) return;
-      if (cache(id,CACHE,level)) return;
-      inFlight.add(id);
-      active = true;
-      const value = await request(view,key,page,null,false,level,selected);
-      if (current()) saveRecap(CACHE,id,value,level);
     } catch (err) {
-      if (current() && err?.kind !== 'canceled')
-        view.commentDetailError = 'Couldn’t load ' + LEVELS[level].label + ' comments. Tap to retry.';
+      if (current() && err?.kind !== 'canceled') {
+        view.commentDetailError = err?.kind === 'ungrounded' ? 'No additional grounded detail. Keeping the Short recap.' :
+          err?.kind === 'detail-busy' ? err.message : 'More detail isn’t available for these comments. Tap to retry.';
+      }
     } finally {
-      if (active) inFlight.delete(id);
+      detailWaiting.delete(job);
       if (view.commentDetailJob === job) view.commentDetailJob = null;
       status(id);
-      if (active) { scheduleAuto(); scheduleRecovery(); }
+      scheduleAuto();
+      scheduleRecovery();
     }
   }
   function mobileFeedRecapRow(card, parent) {
