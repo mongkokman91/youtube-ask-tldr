@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.32
+// @version      0.3.33
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,13 +49,14 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.32';
+  const SCRIPT_VERSION = '0.3.33';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 14000, VIDEO_DEADLINE_MS = 28000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
-  const SHORT_RECAP_SETTLE_MS = 1800, SHORT_RECAP_MIN_GAP_MS = 20000;
-  let shortRecapTimer, lastShortAuto = -Infinity;
-  let videoFlight = null, videoWaitUntil = 0, videoWaitMessage = '';
+  const SHORT_RECAP_SETTLE_MS = 1800, SHORT_RECAPS_PER_WINDOW = 3;
+  const MAX_VIDEO_RECAPS = 2, MAX_QUEUED_VIDEO_RECAPS = 8;
+  const shortAutoStarts = [], videoFlights = new Set(), videoQueue = new Map();
+  let shortRecapTimer, videoWaitUntil = 0, videoWaitMessage = '';
   const DETAIL = PREFIX + 'detail-level-v2'; // Start at Short; remember subsequent explicit choices.
   const MODEL_MODE = PREFIX + 'recap-model-mode-v1';
   const LEVELS = {
@@ -944,11 +945,11 @@
   function renderVideoRecap(view,first,key) {
     const language = videoLanguage(), address = videoRecapStorageKey(view.id,language);
     const record = cachedVideoRecap(view.id,language);
-    const busy = videoFlight === address, note = videoNotes.get(address) || '';
+    const busy = videoFlights.has(address), queued = videoQueue.has(address), note = videoNotes.get(address) || '';
     view.videoSection.hidden = view.short ? !(record || busy || note) : !(record || key || view.watch || view === first);
     view.videoButton.hidden = Boolean(record) || (view.short && !busy && !note);
-    view.videoButton.disabled = busy;
-    view.videoButton.textContent = busy ? 'Recapping video…' : key ? (view.short ? 'Retry video recap' : 'Recap video') : 'Set key to recap video';
+    view.videoButton.disabled = busy || queued;
+    view.videoButton.textContent = busy ? 'Recapping video…' : queued ? 'Video recap queued…' : key ? (view.short ? 'Retry video recap' : 'Recap video') : 'Set key to recap video';
     view.videoLabel.textContent = record ? 'Video recap · Written by ' + RECAP_WRITERS[record.provider] : '';
     view.videoLabel.hidden = !record;
     view.videoBody.textContent = record?.text || '';
@@ -1054,6 +1055,7 @@
     for (const model of models) {
       const now = Date.now(), lite = model === MODEL, hydrogen = model === HYDROGEN_MODEL;
       if (!current()) throw error('Video recap canceled.','video-canceled');
+      if (now < videoWaitUntil) throw error(videoWaitMessage,'video-quota');
       const budget = deadline-now;
       if (budget < 2000) break;
       if (!lite && forceFlashLite()) break;
@@ -1082,23 +1084,28 @@
   }
   function canAutoShort() {
     return !document.hidden && !navigating && location.pathname !== '/watch' &&
-      autoEnabled() && !!getKey() && !videoFlight && Date.now() >= videoWaitUntil;
+      autoEnabled() && !!getKey() && !videoQueue.size && videoFlights.size < MAX_VIDEO_RECAPS &&
+      Date.now() >= videoWaitUntil;
   }
   function scheduleShortVideoRecap() {
     clearTimeout(shortRecapTimer);
     if (!canAutoShort()) return;
     const page = location.href;
     shortRecapTimer = setTimeout(() => {
-      if (!canAutoShort() || location.href !== page ||
-          Date.now() - lastShortAuto < SHORT_RECAP_MIN_GAP_MS) return;
+      if (!canAutoShort() || location.href !== page) return;
+      trimWindow(shortAutoStarts);
+      if (shortAutoStarts.length >= SHORT_RECAPS_PER_WINDOW) return;
       const language = videoLanguage();
-      const view = [...seen.values()].find(v => visibleShort(v) && !cachedVideoRecap(v.id,language) &&
-        !autoShortAttempts.has(videoRecapStorageKey(v.id,language)));
+      const view = [...seen.values()].find(v => {
+        const address = videoRecapStorageKey(v.id,language);
+        return visibleShort(v) && !videoFlights.has(address) && !cachedVideoRecap(v.id,language) &&
+          !autoShortAttempts.has(address);
+      });
       if (!view) return;
       const address = videoRecapStorageKey(view.id,language);
       if (autoShortAttempts.size >= 120) autoShortAttempts.delete(autoShortAttempts.values().next().value);
       autoShortAttempts.add(address);
-      lastShortAuto = Date.now();
+      shortAutoStarts.push(Date.now());
       void runVideoRecap(view,null,true);
     },SHORT_RECAP_SETTLE_MS);
   }
@@ -1106,13 +1113,22 @@
     // Feed cards should not become error banners. Explicit requests still explain failures.
     return !automatic || kind === 'video-auth';
   }
-  async function runVideoRecap(view,event,automatic=false) {
-    if (automatic ? !canAutoShort() || !visibleShort(view) : !event?.isTrusted) return;
+  function drainVideoQueue() {
+    while (videoQueue.size && videoFlights.size < MAX_VIDEO_RECAPS) {
+      const [address,job] = videoQueue.entries().next().value;
+      videoQueue.delete(address);
+      if (job.page === location.href && job.key === getKey() && job.language === videoLanguage()) {
+        void runVideoRecap(job.view,null,false,job);
+      }
+      status(job.view.id);
+    }
+  }
+  async function runVideoRecap(view,event,automatic=false,queuedJob=null) {
+    if (automatic ? !canAutoShort() || !visibleShort(view) : !event?.isTrusted && !queuedJob) return;
     if (!view.box?.isConnected || !liveView(view) || navigating) return;
     const {id} = view, page = location.href, language = videoLanguage(), address = videoRecapStorageKey(id,language);
-    if (cachedVideoRecap(id,language) || videoFlight === address) return;
-    if (videoFlight) { setVideoNote(address,'Finish the other video recap first.'); status(id); return; }
-    const key = getKey() || (!automatic && setKey());
+    if (cachedVideoRecap(id,language) || videoFlights.has(address) || videoQueue.has(address)) return;
+    const key = getKey() || (!automatic && !queuedJob && setKey());
     if (!key) return;
     if (Date.now() < videoWaitUntil) {
       if (!automatic) { setVideoNote(address,videoWaitMessage); status(id); }
@@ -1122,7 +1138,17 @@
       key === getKey() && videoLanguage() === language && liveView(view);
     const canStartModel = () => current() && (!automatic || (!document.hidden && autoEnabled() && visibleShort(view)));
     if (!canStartModel()) return;
-    videoFlight = address;
+    if (videoFlights.size >= MAX_VIDEO_RECAPS) {
+      if (!automatic) {
+        if (videoQueue.size < MAX_QUEUED_VIDEO_RECAPS) {
+          videoQueue.set(address,{view,page,key,language});
+          setVideoNote(address,'');
+        } else setVideoNote(address,'Video recap queue is full. Try again when a recap finishes.');
+        status(id);
+      }
+      return;
+    }
+    videoFlights.add(address);
     const deadline = Date.now() + VIDEO_DEADLINE_MS;
     setVideoNote(address,'');
     status(id);
@@ -1138,15 +1164,16 @@
       if (current()) saveVideoRecap(id,language,recap);
     } catch (err) {
       if (current() && err?.kind !== 'video-canceled') {
-        if (err?.retryAt) {
+        if (err?.retryAt && err.retryAt > videoWaitUntil) {
           videoWaitUntil = err.retryAt;
           videoWaitMessage = err.message;
         }
         if (showVideoFailure(automatic,err?.kind)) setVideoNote(address,err?.message || 'Couldn’t recap this video.');
       }
     } finally {
-      videoFlight = null;
+      videoFlights.delete(address);
       status(id);
+      drainVideoQueue();
     }
   }
 
@@ -2047,6 +2074,7 @@
   }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content','title','aria-label','content-type','video-id']});
   document.addEventListener('yt-navigate-start', () => {
     navigating = true;
+    videoQueue.clear();
     clearTimeout(shortRecapTimer);
     clearVideoFeedGate();
     resetPending();
