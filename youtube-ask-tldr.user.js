@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.38
+// @version      0.3.39
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,14 +49,15 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.38';
+  const SCRIPT_VERSION = '0.3.39';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 14000, VIDEO_DEADLINE_MS = 28000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
   const SHORT_RECAP_SETTLE_MS = 1800, SHORT_RECAPS_PER_WINDOW = 3;
   const MAX_VIDEO_RECAPS = 2, MAX_QUEUED_VIDEO_RECAPS = 8;
   const shortAutoStarts = [], videoFlights = new Set(), videoQueue = new Map();
-  let shortRecapTimer, videoWaitUntil = 0, videoWaitMessage = '';
+  let shortRecapTimer, videoQueueTimer, videoWaitUntil = 0, videoWaitMessage = '';
+  const videoManualWaiting = () => [...videoQueue.values()].some(job=>job.page === location.href && job.readyAt <= Date.now());
   let pageDetail = 'short', detailPage = '';
   const VIDEO_LEVELS = {short:50,balanced:80,detailed:130}, videoChoices = new Map();
   const videoLevel = id => videoChoices.get(id) || 'short';
@@ -1071,7 +1072,7 @@
             if (code === 403) return fail('Gemini denied access to the video or project.','video-auth');
             if (code === 408 || code === 504) return timedOut();
             if (code === 0 || code >= 500) return fail('Gemini video recap is temporarily unavailable.','video-unavailable');
-            if (code < 200 || code >= 300) return fail('Gemini couldn’t process this public video.','video-unavailable');
+            if (code < 200 || code >= 300) return fail('Gemini couldn’t process this public video.','video-input');
             try {
               const summary = answer(JSON.parse(body));
                if (summary && !englishRecap(summary)) return fail('The model didn’t return an English video recap.','wrong-language');
@@ -1094,6 +1095,7 @@
   async function askVideoWithFallback(key,uri,language,current,automatic,deadline,level) {
     const models = forceFlashLite() ? [MODEL] : automatic ? [MODEL,HYDROGEN_MODEL,VIDEO_RESERVE_MODEL] :
       [HYDROGEN_MODEL,MODEL,VIDEO_RESERVE_MODEL];
+    let nextAt = Infinity;
     for (const model of models) {
       const now = Date.now(), lite = model === MODEL, hydrogen = model === HYDROGEN_MODEL;
       if (!current()) throw error('Video recap canceled.','video-canceled');
@@ -1101,20 +1103,23 @@
       const budget = deadline-now;
       if (budget < 2000) break;
       if (!lite && forceFlashLite()) break;
-      if (Math.max(videoRouteBackoff.get(model) || 0,lite ? geminiAvailableAt(now) : hydrogen ? hydrogenAvailableAt(now) : now) > now) continue;
+      const routeAt = Math.max(videoRouteBackoff.get(model) || 0,lite ? geminiAvailableAt(now) : hydrogen ? hydrogenAvailableAt(now) : now);
+      if (routeAt > now) { nextAt = Math.min(nextAt,routeAt); continue; }
       trimWindow(starts);
-      if (starts.length >= TOTAL_PER_WINDOW) break;
+      if (starts.length >= TOTAL_PER_WINDOW) { nextAt = Math.max(starts[0] + WINDOW_MS + 20,Math.min(nextAt,now)); break; }
       starts.push(now);
       if (hydrogen) hydrogenStarts.push(now);
       const timeout = Math.min(budget,automatic ? 9000 : VIDEO_RECAP_MS);
       try { return await askVideoGemini(key,uri,language,model,timeout,level); }
       catch (err) {
-        if (err?.kind === 'wrong-language') continue;
+        if (['wrong-language','video-input','video-ungrounded'].includes(err?.kind)) continue;
         if (err?.sharedVideoQuota || !['video-quota','video-unavailable','video-timeout','video-response'].includes(err?.kind)) throw err;
-        videoRouteBackoff.set(model,err.retryAt || Date.now() + 61000);
+        const retryAt = err.retryAt || Date.now() + 12000;
+        videoRouteBackoff.set(model,Math.max(retryAt,videoRouteBackoff.get(model) || 0));
+        nextAt = Math.min(nextAt,retryAt);
       }
     }
-    return null;
+    return Number.isFinite(nextAt) ? {retryAt:nextAt} : null;
   }
   function visibleShort(view) {
     if (!view?.short || view.watch || !view.box?.isConnected || !isLoaded(view) ||
@@ -1127,7 +1132,7 @@
   }
   function canAutoShort() {
     return !document.hidden && !navigating && location.pathname !== '/watch' &&
-      autoEnabled() && !!getKey() && !videoQueue.size && videoFlights.size < MAX_VIDEO_RECAPS &&
+      autoEnabled() && !!getKey() && !videoManualWaiting() && videoFlights.size < MAX_VIDEO_RECAPS &&
       Date.now() >= videoWaitUntil;
   }
   function scheduleShortVideoRecap() {
@@ -1157,15 +1162,27 @@
     return !automatic || kind === 'video-auth';
   }
   function drainVideoQueue() {
-    while (videoQueue.size && videoFlights.size < MAX_VIDEO_RECAPS) {
-      const [address,job] = videoQueue.entries().next().value;
-      videoQueue.delete(address);
-      if (job.page === location.href && job.key === getKey() && job.language === videoLanguage() &&
-          job.level === videoLevel(job.view.id)) {
-        void runVideoRecap(job.view,null,false,job);
+    clearTimeout(videoQueueTimer);
+    videoQueueTimer = undefined;
+    const now = Date.now();
+    let wakeAt = Infinity;
+    for (const [address,job] of videoQueue) {
+      if (job.page !== location.href || job.key !== getKey() || job.language !== videoLanguage() ||
+          job.level !== videoLevel(job.view.id) || navigating || !job.view.box?.isConnected || !liveView(job.view)) {
+        videoQueue.delete(address); status(job.view.id); continue;
       }
+      if (job.expires <= now) {
+        videoQueue.delete(address);
+        setVideoNote(address,'No free video recap is available right now.'); status(job.view.id); continue;
+      }
+      wakeAt = Math.min(wakeAt,job.expires);
+      if (job.readyAt > now) { wakeAt = Math.min(wakeAt,job.readyAt); continue; }
+      if (document.hidden || videoFlights.size >= MAX_VIDEO_RECAPS) continue;
+      videoQueue.delete(address);
+      void runVideoRecap(job.view,null,false,job);
       status(job.view.id);
     }
+    if (wakeAt < Infinity) videoQueueTimer = setTimeout(drainVideoQueue,Math.max(30,wakeAt-Date.now()));
   }
   async function runVideoRecap(view,event,automatic=false,queuedJob=null) {
     if (automatic ? !canAutoShort() || !visibleShort(view) : !event?.isTrusted && !queuedJob) return;
@@ -1183,10 +1200,11 @@
       key === getKey() && videoLanguage() === language && liveView(view);
     const canStartModel = () => current() && (!automatic || (!document.hidden && autoEnabled() && visibleShort(view)));
     if (!canStartModel()) return;
+    const job = queuedJob || {view,page,key,language,level,readyAt:Date.now(),expires:Date.now()+100000,attempt:0};
     if (videoFlights.size >= MAX_VIDEO_RECAPS) {
       if (!automatic) {
         if (videoQueue.size < MAX_QUEUED_VIDEO_RECAPS) {
-          videoQueue.set(address,{view,page,key,language,level});
+          videoQueue.set(address,job);
           setVideoNote(address,'');
         } else setVideoNote(address,'Video recap queue is full. Try again when a recap finishes.');
         status(id);
@@ -1198,12 +1216,18 @@
     setVideoNote(address,'');
     status(id);
     try {
-      const uri = await verifiedPublicVideo(id,canStartModel,view.short);
+      const uri = job.uri || await verifiedPublicVideo(id,canStartModel,view.short);
       if (!canStartModel()) return;
       const recap = await askVideoWithFallback(key,uri,language,canStartModel,automatic,deadline,level);
-      if (!recap) {
+      if (!recap?.text) {
         if (automatic) autoShortAttempts.delete(address);
-        else if (current()) setVideoNote(address,'No free video recap is available right now. Try again later.');
+        else if (current()) {
+          const readyAt = Math.max(recap?.retryAt || 0,Date.now()+1200);
+          if (recap?.retryAt && job.attempt < 1 && readyAt+3000 < job.expires && videoQueue.size < MAX_QUEUED_VIDEO_RECAPS)
+            videoQueue.set(address,{...job,uri,readyAt,attempt:job.attempt+1});
+          else setVideoNote(address,recap?.retryAt ? 'No free video recap is available right now.' :
+            'The available models couldn’t recap this video in English.');
+        }
         return;
       }
       if (current()) saveVideoRecap(id,language,recap,level);
@@ -1219,6 +1243,7 @@
       videoFlights.delete(address);
       status(id);
       drainVideoQueue();
+      scheduleAuto();
     }
   }
 
@@ -1678,12 +1703,12 @@
     return bottom > 0 && top < window.innerHeight * 1.5;
   }
   function scheduleAuto() {
-    if (autoTimer || deepWaiting.size || foregroundDetailReady() || !canAuto()) return;
+    if (autoTimer || deepWaiting.size || videoManualWaiting() || foregroundDetailReady() || !canAuto()) return;
     const page = location.href;
     if (!isRecapList() && batchPage === page && !firstWave && !resumeWave && !recovery && Date.now() > scrollPermit) return;
     autoTimer = setTimeout(() => {
       autoTimer = undefined;
-      if (!canAuto() || deepWaiting.size || foregroundDetailReady()) return;
+      if (!canAuto() || deepWaiting.size || videoManualWaiting() || foregroundDetailReady()) return;
       if (page !== location.href) { scheduleAuto(); return; }
       if (batchPage !== page) { cancelBudgetWake(); batchPage = page; firstWave = true; scrollPermit = 0; }
       if (recovery && limitedPage !== page) clearCooldown();
@@ -2259,7 +2284,7 @@
   });
   document.addEventListener('yt-navigate-finish', () => { navigating = false; scheduleScan(); });
   window.addEventListener('popstate', () => { navigating = false; scheduleScan(); });
-  document.addEventListener('visibilitychange', () => { scheduleAuto(); scheduleRecovery(); });
+  document.addEventListener('visibilitychange', () => { drainVideoQueue(); scheduleAuto(); scheduleRecovery(); });
   window.addEventListener('focus', scheduleScan);
   syncVideoFeedGate();
   scheduleScan();
