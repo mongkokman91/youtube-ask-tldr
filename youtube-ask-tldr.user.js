@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.39
+// @version      0.3.40
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,8 +49,8 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.39';
-  const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 14000, VIDEO_DEADLINE_MS = 28000, VIDEO_PREFLIGHT_MS = 6500;
+  const SCRIPT_VERSION = '0.3.40';
+  const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 35000, VIDEO_DEADLINE_MS = 85000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
   const SHORT_RECAP_SETTLE_MS = 1800, SHORT_RECAPS_PER_WINDOW = 3;
@@ -1056,8 +1056,9 @@
         clearTimeout(timer);
         fn(value);
       }
-      const fail = (message,kind) => settle(reject,error(message,kind));
-      const timedOut = () => fail('Video recap took too long. Tap to try again.','video-timeout');
+      const fail = (message,kind,status) => settle(reject,{...error(message,kind),status});
+      const timedOut = (status=0) => fail('Gemini didn’t finish processing the video within the time limit.','video-timeout',
+        Number.isInteger(status) ? status : 0);
       try {
         const req = GM_xmlhttpRequest({
           method:'POST',url:API,anonymous:true,redirect:'error',timeout:timeoutMs,
@@ -1069,10 +1070,14 @@
               return fail('Gemini rejected the saved key.','video-auth');
             if (code === 429) return settle(reject,videoQuotaError(body,res.responseHeaders));
             if (code === 402) return fail('Video recap isn’t available on this Gemini project without billing.','video-auth');
-            if (code === 403) return fail('Gemini denied access to the video or project.','video-auth');
-            if (code === 408 || code === 504) return timedOut();
-            if (code === 0 || code >= 500) return fail('Gemini video recap is temporarily unavailable.','video-unavailable');
-            if (code < 200 || code >= 300) return fail('Gemini couldn’t process this public video.','video-input');
+            if (code === 403) {
+              if (/API_KEY_(?:SERVICE_BLOCKED|HTTP_REFERRER_BLOCKED|IP_ADDRESS_BLOCKED)|SERVICE_DISABLED/i.test(body))
+                return fail('The Gemini project or key blocks video requests.','video-auth',403);
+              return fail('Gemini couldn’t access this video (403).','video-input',403);
+            }
+            if (code === 408 || code === 504) return timedOut(code);
+            if (code === 0 || code >= 500) return fail('Gemini video recap is temporarily unavailable.','video-unavailable',code);
+            if (code < 200 || code >= 300) return fail('Gemini couldn’t process this public video.','video-input',code);
             try {
               const summary = answer(JSON.parse(body));
                if (summary && !englishRecap(summary)) return fail('The model didn’t return an English video recap.','wrong-language');
@@ -1096,6 +1101,7 @@
     const models = forceFlashLite() ? [MODEL] : automatic ? [MODEL,HYDROGEN_MODEL,VIDEO_RESERVE_MODEL] :
       [HYDROGEN_MODEL,MODEL,VIDEO_RESERVE_MODEL];
     let nextAt = Infinity;
+    const failures = [];
     for (const model of models) {
       const now = Date.now(), lite = model === MODEL, hydrogen = model === HYDROGEN_MODEL;
       if (!current()) throw error('Video recap canceled.','video-canceled');
@@ -1104,14 +1110,17 @@
       if (budget < 2000) break;
       if (!lite && forceFlashLite()) break;
       const routeAt = Math.max(videoRouteBackoff.get(model) || 0,lite ? geminiAvailableAt(now) : hydrogen ? hydrogenAvailableAt(now) : now);
-      if (routeAt > now) { nextAt = Math.min(nextAt,routeAt); continue; }
+      if (routeAt > now) { failures.push({kind:'video-cooldown'}); nextAt = Math.min(nextAt,routeAt); continue; }
       trimWindow(starts);
-      if (starts.length >= TOTAL_PER_WINDOW) { nextAt = Math.max(starts[0] + WINDOW_MS + 20,Math.min(nextAt,now)); break; }
+      if (starts.length >= TOTAL_PER_WINDOW) {
+        failures.push({kind:'local-budget'}); nextAt = starts[0] + WINDOW_MS + 20; break;
+      }
       starts.push(now);
       if (hydrogen) hydrogenStarts.push(now);
       const timeout = Math.min(budget,automatic ? 9000 : VIDEO_RECAP_MS);
       try { return await askVideoGemini(key,uri,language,model,timeout,level); }
       catch (err) {
+        failures.push({kind:err?.kind,status:err?.status});
         if (['wrong-language','video-input','video-ungrounded'].includes(err?.kind)) continue;
         if (err?.sharedVideoQuota || !['video-quota','video-unavailable','video-timeout','video-response'].includes(err?.kind)) throw err;
         const retryAt = err.retryAt || Date.now() + 12000;
@@ -1119,7 +1128,22 @@
         nextAt = Math.min(nextAt,retryAt);
       }
     }
-    return Number.isFinite(nextAt) ? {retryAt:nextAt} : null;
+    return {retryAt:Number.isFinite(nextAt) ? nextAt : null,failures};
+  }
+  function explainVideoFailure(result) {
+    const rows = result?.failures || [];
+    const kind = name => rows.some(f=>f.kind === name);
+    const input = rows.find(f=>f.kind === 'video-input');
+    if (kind('video-timeout')) return 'Gemini didn’t finish processing this video in time.';
+    if (rows.some(f=>f.status === 503)) return 'Gemini’s video service is overloaded (503).';
+    if (kind('video-quota')) return 'Gemini’s free video quota is busy.';
+    if (kind('video-unavailable')) return 'Gemini’s video service couldn’t complete the request.';
+    if (kind('local-budget')) return 'The script’s free request window is full.';
+    if (kind('video-cooldown')) return 'The free Gemini video routes are cooling down.';
+    if (input) return 'Gemini couldn’t process this public video' + (input.status ? ' ('+input.status+').' : '.');
+    if (kind('wrong-language')) return 'The model didn’t return an English video recap.';
+    if (kind('video-ungrounded')) return 'Gemini didn’t find enough in the video to recap.';
+    return 'No free video recap is available right now.';
   }
   function visibleShort(view) {
     if (!view?.short || view.watch || !view.box?.isConnected || !isLoaded(view) ||
@@ -1200,7 +1224,7 @@
       key === getKey() && videoLanguage() === language && liveView(view);
     const canStartModel = () => current() && (!automatic || (!document.hidden && autoEnabled() && visibleShort(view)));
     if (!canStartModel()) return;
-    const job = queuedJob || {view,page,key,language,level,readyAt:Date.now(),expires:Date.now()+100000,attempt:0};
+    const job = queuedJob || {view,page,key,language,level,readyAt:Date.now(),expires:Date.now()+150000,attempt:0};
     if (videoFlights.size >= MAX_VIDEO_RECAPS) {
       if (!automatic) {
         if (videoQueue.size < MAX_QUEUED_VIDEO_RECAPS) {
@@ -1212,7 +1236,7 @@
       return;
     }
     videoFlights.add(address);
-    const deadline = Date.now() + VIDEO_DEADLINE_MS;
+    const deadline = Math.min(job.expires,Date.now() + (automatic ? 28000 : VIDEO_DEADLINE_MS));
     setVideoNote(address,'');
     status(id);
     try {
@@ -1225,8 +1249,7 @@
           const readyAt = Math.max(recap?.retryAt || 0,Date.now()+1200);
           if (recap?.retryAt && job.attempt < 1 && readyAt+3000 < job.expires && videoQueue.size < MAX_QUEUED_VIDEO_RECAPS)
             videoQueue.set(address,{...job,uri,readyAt,attempt:job.attempt+1});
-          else setVideoNote(address,recap?.retryAt ? 'No free video recap is available right now.' :
-            'The available models couldn’t recap this video in English.');
+          else setVideoNote(address,explainVideoFailure(recap));
         }
         return;
       }
