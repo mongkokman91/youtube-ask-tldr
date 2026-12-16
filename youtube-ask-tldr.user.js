@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.40
+// @version      0.3.41
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -2058,7 +2058,9 @@
   let feedGate = null;
   function isVideoFeedPage() {
     return !navigating && location.hostname === 'm.youtube.com' &&
-      (location.pathname === '/' || location.pathname === '/feed/subscriptions');
+      (location.pathname === '/' || location.pathname === '/feed/subscriptions' ||
+        /^\/@[^/]+(?:\/videos)?\/?$/.test(location.pathname) ||
+        /^\/(?:channel|c|user)\/[^/]+(?:\/videos)?\/?$/.test(location.pathname));
   }
   function feedVideoCards(grid) {
     return [...grid.children].filter(x => x.matches('ytm-rich-item-renderer,ytm-video-with-context-renderer,ytm-media-item'));
