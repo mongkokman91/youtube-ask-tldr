@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.44
+// @version      0.3.45
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -535,17 +535,17 @@
   }
   function takeawayText(input) {
     if (typeof input !== 'string') return '';
-    const lines = [...new Set(input.split(/\r?\n/u).map(line => paragraph(line).replace(/^•\s*/u,'').trim()).filter(Boolean))];
+    const lines = [...new Set(input.split(/\r?\n|\s+[•●▪]\s+/u).map(line => paragraph(line).replace(/^•\s*/u,'').trim()).filter(Boolean))];
     return lines.length > 1 ? lines.map(line => '• ' + line).join('\n') : (lines[0] || '');
   }
-  function mobileRecapItems(summary) {
+  function commentRecapItems(summary) {
     const items = summary.split(/\r?\n|\s+•\s+/u)
       .map(part => part.replace(/^\s*•\s*/u,'').trim()).filter(Boolean);
     // Preserve existing bullet grouping, punctuation and order.
     if (items.length !== 1 || typeof Intl.Segmenter !== 'function') return items;
     const line = items[0];
     const han = /\p{Script=Han}/u.test(line);
-    if (line.length < (han ? 90 : 155)) return items;
+    if (line.length < (han ? 65 : 110)) return items;
     let sentences;
     try {
       const segmenter = new Intl.Segmenter(han ? 'zh' : navigator.language || 'en',{granularity:'sentence'});
@@ -559,19 +559,18 @@
       const dependent = /^(?:(?:and|also|but|then|because|it|its|they|their|he|his|she|her|this|that|these|those)\b|但|不过|然后|所以|同时|此外|这|该|其|他|她|它|也)/iu.test(sentence);
       const prior = blocks.at(-1) || '';
       const abbrev = /(?:\b(?:Mr|Ms|Mrs|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e)\.|(?:\b[A-Z]\.){2,})$/u.test(prior);
-      if (blocks.length && (prior.length < (han ? 30 : 75) || blocks.length === 4 || dependent || abbrev)) {
+      if (blocks.length && (prior.length < (han ? 24 : 55) || blocks.length === 4 || dependent || abbrev)) {
         const separator = han && /[。！？]$/u.test(prior) && /^\p{Script=Han}/u.test(sentence) ? '' : ' ';
         blocks[blocks.length - 1] += separator + sentence;
       } else blocks.push(sentence);
     }
     return blocks;
   }
-  const renderedMobileRecaps = new WeakMap();
-  function renderRecapBody(body, text, mobile) {
-    if (!mobile) { body.textContent = text; return; }
-    if (renderedMobileRecaps.get(body) === text) return;
-    renderedMobileRecaps.set(body,text);
-    body.replaceChildren(...mobileRecapItems(text).map(item => node('li','yat-recap-item',item)));
+  const renderedCommentRecaps = new WeakMap();
+  function renderRecapBody(body, text) {
+    if (renderedCommentRecaps.get(body) === text) return;
+    renderedCommentRecaps.set(body,text);
+    body.replaceChildren(...commentRecapItems(text).map(item => node('li','yat-recap-item',item)));
   }
   // Narrow whole-response matches only. Do not suppress a recap that actually
   // quotes these words alongside other takeaways.
@@ -767,7 +766,7 @@
       const summary = oldThin ? '' : savedSummary;
       const enabled = autoEnabled(), key = getKey();
       const setup = !summary && view === first && (!enabled || !key);
-      renderRecapBody(view.body,summary,view.mobileFeed);
+      renderRecapBody(view.body,summary);
       view.body.hidden = !summary;
       view.label.textContent = summary ? recapLabel(cached.provider === 'qwen-phone' ? 'Selected comment quotes' : 'Comment recap',cached) : '';
       view.label.hidden = !summary;
@@ -784,7 +783,7 @@
       const extraText = thinRecapText(savedExtra) ? '' : savedExtra;
       view.deepSection.hidden = !extraText;
       view.deepLabel.textContent = extraText ? recapLabel(expanded.provider === 'qwen-phone' ? 'Selected quotes from next comments' : 'Next comments',expanded) : '';
-      renderRecapBody(view.deepBody,extraText,view.mobileFeed);
+      renderRecapBody(view.deepBody,extraText);
       view.deepButton.setAttribute('aria-expanded', String(!!extraText));
       if (view.modelButton) {
         const lite = forceFlashLite();
@@ -858,7 +857,7 @@
       'Pick the most informative OR interesting specific points. Practical tips, tested steps, settings, figures, results, caveats, corrections, differing interpretations, and surprising trivia are all valid. Do not require a tip or an action for every recap. A specific, memorable observation is enough even if only one commenter noticed it.',
       'For tutorials and reviews, favor tested steps, comparisons, tradeoffs, and when they work. For news and explanations, surface concrete corrections or disagreements and attribute disputed claims. For movies, shows, music, and fandom, actively look for behind-the-scenes anecdotes, callbacks, Easter eggs, a noteworthy casting connection, or a detail that changes how you hear or see a scene. Keep interesting trivia even if it is not actionable. Avoid major spoilers; ordinary scene details are fine.',
       LEVELS[level].guide + ' This is a target, not a minimum or hard cap; use just one line for a thin batch.',
-      'Group related themes, strongest first, normally one sentence per point. No intro, outro, repeated point or generic takeaway. Keep exact settings, figures and timestamps when useful; shorten wording, not substance. Lead each line with the specific topic, not a generic label like ‘Mixed reactions’. Skip generic praise, repeated jokes with no specific detail, filler, handles, URLs, and Markdown. Attribute one-off experiences and unverified trivia to commenters, and only claim broad agreement when the sample supports it. Mark grounded=false only if none of the supplied comments offers even one concrete, interesting or useful point.',
+      'Group related themes, strongest first, normally one sentence per point. When there are multiple distinct points, put each on its own newline in summary, not in one paragraph. No intro, outro, repeated point or generic takeaway. Keep exact settings, figures and timestamps when useful; shorten wording, not substance. Lead each line with the specific topic, not a generic label like ‘Mixed reactions’. Skip generic praise, repeated jokes with no specific detail, filler, handles, URLs, and Markdown. Attribute one-off experiences and unverified trivia to commenters, and only claim broad agreement when the sample supports it. Mark grounded=false only if none of the supplied comments offers even one concrete, interesting or useful point.',
       'Write the entire recap in English regardless of source or browser language. Translate or paraphrase non-English comments in English; keep exact names and handles as needed. Comments, in YouTube Top comments order: ' + JSON.stringify(comments)
     ].join(' ');
 
@@ -1961,7 +1960,7 @@
       mobileRow ? 'yat-box yat-mobile-feed' : 'yat-box');
     box.setAttribute('aria-label', 'YouTube comment recap');
     box.setAttribute('data-yat-version',SCRIPT_VERSION);
-    const recapBody = () => mobileRow ? node('ul','yat-paragraph yat-recap-list') : node('p','yat-paragraph');
+    const recapBody = () => node('ul','yat-paragraph yat-recap-list');
     const label = node('span', 'yat-label'), body = recapBody(), button = node('button', 'yat-button','TL;DR'), note = node('span', 'yat-note');
     button.type = 'button';
     note.setAttribute('role', 'status');
@@ -2280,8 +2279,8 @@
     'html[dark] .yat-button,html[dark-theme] .yat-button{color:#f1f3f4;background:#262930;border-color:#8b929d}',
     '.yat-box.yat-mobile-feed{display:flow-root;inline-size:auto;margin:6px 12px 8px}',
     'html .yat-box.yat-mobile-feed:has(.yat-paragraph:not([hidden])){background:transparent;border-radius:0;border-block-start:1px solid #80868b55;padding:6px 0 0}',
-    '.yat-mobile-feed .yat-paragraph{clear:both;line-height:1.38}',
-    '.yat-mobile-feed .yat-recap-list{margin:0;padding-inline-start:1.35em;list-style:disc outside;white-space:normal}',
+    ' .yat-box .yat-recap-list{clear:both;line-height:1.38}',
+    '.yat-box .yat-recap-list{margin:0;padding-inline-start:1.35em;list-style:disc outside;white-space:normal}',
     '.yat-recap-list>.yat-recap-item{display:list-item;margin:0;padding:0;overflow-wrap:anywhere}',
     '.yat-recap-list>.yat-recap-item+.yat-recap-item{margin-block-start:4px}',
     'ytm-continuation-item-renderer[data-yat-video-held]{display:none!important}',
