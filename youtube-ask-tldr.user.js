@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.42
+// @version      0.3.43
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.42';
+  const SCRIPT_VERSION = '0.3.43';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 35000, VIDEO_DEADLINE_MS = 85000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -757,10 +757,11 @@
   function status(id, first = firstUncachedView()) {
     for (const view of listeners.get(id)?.views || []) {
       if (!liveView(view)) { view.box.hidden = true; continue; }
-      const level = view.commentDetail ? view.commentLevel || 'short' : detailLevel();
+      const picker = view.watchCommentDetail || view.commentDetail;
+      const level = view.commentLevel || (view.commentDetail ? 'short' : detailLevel());
       const selected = cache(id,CACHE,level);
-      const cached = selected || (view.commentDetail ? cache(id,CACHE,'short') : null);
-      const expanded = view.expanded ? cache(id,DEEP_CACHE,view.commentDetail ? 'short' : level) : null;
+      const cached = selected || (picker ? cache(id,CACHE,'short') : null);
+      const expanded = view.expanded ? cache(id,DEEP_CACHE,view.commentDetail ? 'short' : detailLevel()) : null;
       const savedSummary = cached ? takeawayText(cached.text) : '';
       const oldThin = thinRecapText(savedSummary);
       const summary = oldThin ? '' : savedSummary;
@@ -770,12 +771,13 @@
       view.body.hidden = !summary;
       view.label.textContent = summary ? recapLabel(cached.provider === 'qwen-phone' ? 'Selected comment quotes' : 'Comment recap',cached) : '';
       view.label.hidden = !summary;
-      if (view.commentDetail) {
-        view.commentDetail.hidden = !summary;
-        updateDetailGroup(view.commentDetail,level);
-        if (cached && level !== 'short' && !selected) view.label.textContent += ' · Short';
-        view.commentDetailStatus.textContent = !selected && level !== 'short' ?
-          (view.commentDetailJob ? (view.commentDetailJob.active ? 'Loading ' : 'Queued: ') + LEVELS[level].label + ' comments…' : view.commentDetailError || '') : '';
+      if (picker) {
+        picker.hidden = !view.watch && !summary;
+        updateDetailGroup(picker,level);
+        if (summary && level !== 'short' && !selected) view.label.textContent += ' · Short';
+        const job = view.commentDetailJob;
+        view.commentDetailStatus.textContent = !selected ?
+          (job ? (job.active ? 'Loading ' : 'Queued: ') + LEVELS[level].label + ' comments…' : view.commentDetailError || '') : '';
         view.commentDetailStatus.hidden = !view.commentDetailStatus.textContent;
       }
       const savedExtra = expanded ? takeawayText(expanded.text) : '';
@@ -784,7 +786,6 @@
       view.deepLabel.textContent = extraText ? recapLabel(expanded.provider === 'qwen-phone' ? 'Selected quotes from next comments' : 'Next comments',expanded) : '';
       renderRecapBody(view.deepBody,extraText,view.mobileFeed);
       view.deepButton.setAttribute('aria-expanded', String(!!extraText));
-      if (view.watchCommentDetail) updateDetailGroup(view.watchCommentDetail,level);
       if (view.modelButton) {
         const lite = forceFlashLite();
         view.modelButton.hidden = !summary && !extraText && !setup && !(view.watch && enabled && key);
@@ -819,7 +820,7 @@
       view.note.hidden = !view.note.textContent;
       if (view.videoSection) renderVideoRecap(view,first,key);
       view.box.hidden = !summary && !extraText && view.button.hidden && view.note.hidden &&
-        view.deepButton?.hidden !== false && view.modelButton?.hidden !== false && view.videoSection?.hidden !== false;
+        view.deepButton?.hidden !== false && view.modelButton?.hidden !== false && view.videoSection?.hidden !== false && picker?.hidden !== false;
     }
   }
   function refresh() {
@@ -1864,15 +1865,20 @@
     for (const control of group.children)
       control.setAttribute('aria-pressed',String(control.dataset.yatDetail === level));
   }
-  async function chooseFeedCommentLevel(view,level) {
+  async function chooseCommentLevel(view,level) {
     const {id} = view, key = getKey(), page = location.href;
     view.commentLevel = level;
     view.commentDetailError = '';
-    if (level === 'short' || cache(id,CACHE,level)) {
+    if ((!view.watch && level === 'short') || cache(id,CACHE,level)) {
       view.commentDetailJob = null; status(id); return;
     }
     if (view.commentDetailJob?.level === level) return;
-    if (!key || !autoEnabled() || !liveView(view) || navigating) { status(id); return; }
+    if (!key || !autoEnabled() || !liveView(view) || navigating) {
+      view.commentDetailJob = null;
+      if (!key || !autoEnabled()) view.commentDetailError = !key ? 'Set a key to load comment recaps.' : 'Turn on comment recaps first.';
+      status(id);
+      return;
+    }
     const job = {level,active:false};
     view.commentDetailJob = job;
     const selected = () => view.commentDetailJob === job ? view.commentLevel : null;
@@ -1922,8 +1928,8 @@
       }
     } catch (err) {
       if (current() && err?.kind !== 'canceled') {
-        view.commentDetailError = err?.kind === 'ungrounded' ? 'No additional grounded detail. Keeping the Short recap.' :
-          err?.kind === 'detail-busy' ? err.message : 'More detail isn’t available for these comments. Tap to retry.';
+        view.commentDetailError = err?.kind === 'ungrounded' ? (cache(id,CACHE,'short') ? 'No additional grounded detail. Keeping the Short recap.' : 'Not enough usable comments for this recap.') :
+          err?.kind === 'detail-busy' ? err.message : err?.kind === 'rate' ? 'The free recap limit is busy. Tap again in a minute.' : 'Comment recap unavailable. Tap the level to retry.';
       }
     } finally {
       detailWaiting.delete(job);
@@ -1971,7 +1977,8 @@
     deepSection.append(deepLabel, deepBody);
     deepButton.type = 'button';
     deepButton.hidden = true;
-    const watchCommentDetail = watch ? makeDetailGroup('Comment recap detail',setDetail) : null;
+    const chooseComment = level=>void chooseCommentLevel(view,level);
+    const watchCommentDetail = watch ? makeDetailGroup('Comment recap detail',chooseComment) : null;
     const modelButton = node('button','yat-button yat-model','Hydrogen first');
     modelButton.type = 'button';
     modelButton.addEventListener('click',event => {
@@ -1993,7 +2000,7 @@
       void runVideoRecap(view,event);
     });
     const commentDetail = !watch && isRecapList() ?
-      makeDetailGroup('Comment recap detail',level=>void chooseFeedCommentLevel(view,level)) : null;
+      makeDetailGroup('Comment recap detail',chooseComment) : null;
     const commentDetailStatus = node('span','yat-note');
     commentDetailStatus.setAttribute('role','status');
     commentDetailStatus.hidden = true;
@@ -2010,8 +2017,7 @@
       if (event.isTrusted && ((view.expanded && cache(view.id,DEEP_CACHE)) || !retryRecap(view,true))) void runDeeper(view);
     });
     box.append(modelButton,label);
-    if (watchCommentDetail) box.append(watchCommentDetail);
-    if (commentDetail) box.append(commentDetail,commentDetailStatus);
+    if (watchCommentDetail || commentDetail) box.append(watchCommentDetail || commentDetail,commentDetailStatus);
     box.append(body,deepSection,button,deepButton,note,videoSection);
     let record = listeners.get(id);
     if (!record) {
