@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.46
+// @version      0.3.47
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -32,7 +32,7 @@
   const SELECTOR = [SHORT_CARD,
     'ytd-rich-item-renderer','ytd-video-renderer','ytd-grid-video-renderer','ytd-compact-video-renderer','yt-lockup-view-model',
     'ytm-rich-item-renderer','ytm-video-with-context-renderer','ytm-video-renderer','ytm-compact-video-renderer',
-    'ytm-grid-video-renderer','ytm-media-item','ytm-lockup-view-model'
+    'ytm-grid-video-renderer','ytm-media-item','ytm-compact-media-item','ytm-video-lockup-renderer','ytm-lockup-view-model'
   ].join(',');
   const TITLE = 'h3 a[href],h4 a[href],a#video-title-link,a#video-title,a.ytLockupMetadataViewModelTitle,a.yt-lockup-metadata-view-model__title,a.media-item-headline';
   const SHORT_TITLE = '.shortsLockupViewModelHostMetadataTitle,.shorts-lockup-view-model__title,[id="video-title"],h3,h4';
@@ -2052,14 +2052,20 @@
   const HISTORY_CARD =
     'ytm-video-with-context-renderer,ytm-video-renderer,ytm-compact-video-renderer,ytm-media-item,yt-lockup-view-model';
   const RELATED_CONTINUATION = 'ytm-continuation-item-renderer,ytd-continuation-item-renderer';
-  const WATCH_EXCLUDED = '[hidden],[aria-hidden="true"],#comments,#playlist,ytm-comment-section-renderer,ytm-comments-entry-point-header-renderer,ytm-engagement-panel-section-list-renderer,ytd-engagement-panel-section-list-renderer,ytm-playlist-panel-renderer,ytd-playlist-panel-renderer,ytm-live-chat-renderer,ytd-live-chat-frame,ytm-slim-video-metadata-section-renderer,ytm-slim-video-metadata-renderer,ytm-reel-shelf-renderer,ytd-reel-shelf-renderer';
+  const WATCH_EXCLUDED = '[hidden],[aria-hidden="true"],#comments,#playlist,ytm-comment-section-renderer,ytm-comments-entry-point-header-renderer,ytm-engagement-panel-section-list-renderer,ytd-engagement-panel-section-list-renderer,ytm-playlist-panel-renderer,ytd-playlist-panel-renderer,ytm-live-chat-renderer,ytd-live-chat-frame,ytm-slim-video-metadata-section-renderer,ytm-slim-video-metadata-renderer,ytm-reel-shelf-renderer,ytd-reel-shelf-renderer,ytm-search,ytm-browse,ytm-pivot-bar-renderer,ytm-menu-popup-renderer,ytm-player';
   const FEED_HOLD = 'data-yat-video-held';
   // Desktop has an explicit recommendations container. Mobile layouts can
   // put related items in a plain section list; accept only watch-page cards
   // outside the metadata, comments, playlist, player and overlays.
   function relatedScope() {
     if (location.pathname !== '/watch') return null;
-    const root = document.querySelector(location.hostname === 'm.youtube.com' ? 'ytm-watch' : 'ytd-watch-flexy[video-id] #related');
+    if (location.hostname === 'm.youtube.com') {
+      // Mobile can place the results beside ytm-watch, not inside it.
+      const watch = document.querySelector('ytm-watch');
+      if (!watch?.isConnected || watch.closest(WATCH_EXCLUDED)) return null;
+      return watch.closest('ytm-app') || document.body;
+    }
+    const root = document.querySelector('ytd-watch-flexy[video-id] #related');
     return root?.isConnected && !root.closest(WATCH_EXCLUDED) ? root : null;
   }
   function relatedCards(root) {
@@ -2078,7 +2084,7 @@
         // Require sibling-branch video links, not merely any video on the
         // page, so a comment/reply/playlist spinner cannot qualify.
         let branch = sentinel;
-        while (branch.parentElement && scope.contains(branch.parentElement)) {
+        for (let depth = 0; depth < 5 && branch.parentElement && scope.contains(branch.parentElement); depth++) {
           const grid = branch.parentElement;
           const prior = [...grid.children].slice(0,[...grid.children].indexOf(branch));
           if (grid.getClientRects().length && cards.some(card => prior.some(p => p.contains(card)))) {
