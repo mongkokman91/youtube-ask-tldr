@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.45
+// @version      0.3.46
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -1945,13 +1945,13 @@
     // Place the recap after it, not inside it as another flex column.
     if (item?.matches('ytm-media-item') && card.contains(item) &&
         !item.closest('a[href],button,[role="button"]')) return row;
-    if (location.pathname !== '/') return null;
-    // Home's full-bleed Lockup has another flex row around its title/avatar.
+    if (location.pathname !== '/' && location.pathname !== '/watch') return null;
+    // A full-bleed full-bleed Lockup has another flex row around its title/avatar.
     // Put the recap after the whole metadata block in the vertical card host.
     const view = parent.closest('yt-lockup-metadata-view-model');
     const metadata = view?.parentElement, host = metadata?.parentElement;
     return metadata?.matches('div.ytLockupViewModelMetadata') &&
-      host?.matches('div.ytLockupViewModelHost.ytLockupViewModelVertical.ytLockupViewModelFullbleed') &&
+      host?.matches('div.ytLockupViewModelHost.ytLockupViewModelVertical') &&
       card.contains(host) && !host.closest('a[href],button,[role="button"]') ? metadata : null;
   }
   function mount(card, id, parent, short, title, watch = false) {
@@ -1998,7 +1998,7 @@
       status(id);
       void runVideoRecap(view,event);
     });
-    const commentDetail = !watch && isRecapList() ?
+    const commentDetail = !watch && (isRecapList() || location.pathname === '/watch') ?
       makeDetailGroup('Comment recap detail',chooseComment) : null;
     const commentDetailStatus = node('span','yat-note');
     commentDetailStatus.setAttribute('role','status');
@@ -2051,22 +2051,63 @@
     'ytm-section-list-renderer ytm-continuation-item-renderer,ytm-browse ytm-continuation-item-renderer';
   const HISTORY_CARD =
     'ytm-video-with-context-renderer,ytm-video-renderer,ytm-compact-video-renderer,ytm-media-item,yt-lockup-view-model';
+  const RELATED_CONTINUATION = 'ytm-continuation-item-renderer,ytd-continuation-item-renderer';
+  const WATCH_EXCLUDED = '[hidden],[aria-hidden="true"],#comments,#playlist,ytm-comment-section-renderer,ytm-comments-entry-point-header-renderer,ytm-engagement-panel-section-list-renderer,ytd-engagement-panel-section-list-renderer,ytm-playlist-panel-renderer,ytd-playlist-panel-renderer,ytm-live-chat-renderer,ytd-live-chat-frame,ytm-slim-video-metadata-section-renderer,ytm-slim-video-metadata-renderer,ytm-reel-shelf-renderer,ytd-reel-shelf-renderer';
   const FEED_HOLD = 'data-yat-video-held';
+  // Desktop has an explicit recommendations container. Mobile layouts can
+  // put related items in a plain section list; accept only watch-page cards
+  // outside the metadata, comments, playlist, player and overlays.
+  function relatedScope() {
+    if (location.pathname !== '/watch') return null;
+    const root = document.querySelector(location.hostname === 'm.youtube.com' ? 'ytm-watch' : 'ytd-watch-flexy[video-id] #related');
+    return root?.isConnected && !root.closest(WATCH_EXCLUDED) ? root : null;
+  }
+  function relatedCards(root) {
+    if (!root) return [];
+    return [...root.querySelectorAll(SELECTOR)].filter(card =>
+      !card.closest(WATCH_EXCLUDED) && !card.closest(NON_VIDEO) &&
+      !card.parentElement?.closest(SELECTOR) && card.getClientRects().length &&
+      card.querySelector('a[href*="/watch?"],a[href*="/shorts/"]'));
+  }
+  function findRelatedContinuation(scope) {
+    if (!scope) return null;
+    const cards = relatedCards(scope);
+    const targets = [...scope.querySelectorAll(RELATED_CONTINUATION)].filter(s =>
+      s.isConnected && !s.closest(WATCH_EXCLUDED) && !s.parentElement?.closest(SELECTOR))
+      .map(sentinel => {
+        // Require sibling-branch video links, not merely any video on the
+        // page, so a comment/reply/playlist spinner cannot qualify.
+        let branch = sentinel;
+        while (branch.parentElement && scope.contains(branch.parentElement)) {
+          const grid = branch.parentElement;
+          const prior = [...grid.children].slice(0,[...grid.children].indexOf(branch));
+          if (grid.getClientRects().length && cards.some(card => prior.some(p => p.contains(card)))) {
+            return {sentinel,grid,history:false,related:true};
+          }
+          if (grid === scope) break;
+          branch = grid;
+        }
+        return null;
+      }).filter(Boolean);
+    return targets.length === 1 ? targets[0] : null;
+  }
   let feedGate = null;
   function isHistoryFeed() { return /^\/feed\/history\/?$/.test(location.pathname); }
   function isVideoFeedPage() {
-    return !navigating && location.hostname === 'm.youtube.com' &&
-      (location.pathname === '/' || location.pathname === '/feed/subscriptions' || isHistoryFeed() ||
+    return !navigating && (location.pathname === '/watch' || location.hostname === 'm.youtube.com') &&
+      (location.pathname === '/watch' || location.pathname === '/' || location.pathname === '/feed/subscriptions' || isHistoryFeed() ||
         /^\/@[^/]+(?:\/videos)?\/?$/.test(location.pathname) ||
         /^\/(?:channel|c|user)\/[^/]+(?:\/videos)?\/?$/.test(location.pathname));
   }
-  function feedVideoCards(grid, history = isHistoryFeed()) {
+  function feedVideoCards(grid, history = isHistoryFeed(), related = false) {
+    if (related) return relatedCards(grid);
     if (history) return [...grid.querySelectorAll(HISTORY_CARD)].filter(card =>
       !card.parentElement?.closest(HISTORY_CARD) && card.querySelector('a[href*="/watch"],a[href*="/shorts/"]'));
     return [...grid.children].filter(x => x.matches('ytm-rich-item-renderer,ytm-video-with-context-renderer,ytm-media-item'));
   }
   function findVideoFeedContinuation() {
     if (!isVideoFeedPage()) return null;
+    if (location.pathname === '/watch') return findRelatedContinuation(relatedScope());
     const history = isHistoryFeed();
     const candidates = [];
     for (const sentinel of document.querySelectorAll(history ? HISTORY_CONTINUATION : MOBILE_VIDEO_CONTINUATION)) {
@@ -2102,7 +2143,7 @@
         gate.page !== location.href || findVideoFeedContinuation()?.sentinel !== gate.sentinel) return;
     event.preventDefault();
     event.stopPropagation();
-    gate.baseline = new Set(feedVideoCards(gate.grid,gate.history));
+    gate.baseline = new Set(feedVideoCards(gate.grid,gate.history,gate.related));
     gate.released = true;
     gate.button.textContent = 'Loading videos…';
     gate.button.disabled = true;
@@ -2117,7 +2158,7 @@
   function syncVideoFeedGate() {
     if (!isVideoFeedPage() || (feedGate && feedGate.page !== location.href)) clearVideoFeedGate();
     const target = findVideoFeedContinuation();
-    const {sentinel,grid,history} = target || {};
+    const {sentinel,grid,history,related} = target || {};
     if (!sentinel) {
       // A native response can remove the old continuation before mounting its replacement.
       if (!feedGate?.released || !feedGate.grid.isConnected) clearVideoFeedGate();
@@ -2127,18 +2168,18 @@
       clearVideoFeedGate();
       const button = node('button','yat-button yat-load-videos','Load more videos');
       button.type = 'button';
-      const gate = {page:location.href,grid,sentinel,button,history,released:false,baseline:null,
+      const gate = {page:location.href,grid,sentinel,button,history,related,released:false,baseline:null,
         observer:new MutationObserver(syncVideoFeedGate)};
       feedGate = gate;
       button.addEventListener('click',event => releaseVideoFeedPage(gate,event));
-      gate.observer.observe(grid,{childList:true,subtree:history});
+      gate.observer.observe(grid,{childList:true,subtree:history || related});
     }
     const gate = feedGate;
     if (gate.sentinel !== sentinel) {
       gate.sentinel.removeAttribute(FEED_HOLD);
       gate.sentinel = sentinel;
       stopVideoFeedLoad(gate);
-    } else if (gate.released && feedVideoCards(grid,gate.history).some(card => !gate.baseline.has(card))) {
+    } else if (gate.released && feedVideoCards(grid,gate.history,gate.related).some(card => !gate.baseline.has(card))) {
       // Some native feeds keep the same continuation host after appending a batch.
       stopVideoFeedLoad(gate);
     }
@@ -2150,8 +2191,8 @@
     if (navigating) return;
     let changed = false;
     for (const [card, view] of seen) if (!card.isConnected || !card.contains(view.box) || (view.watch && !liveView(view))) { dispose(card, view); changed = true; }
-    if (location.pathname === '/watch') {
-      for (const [card, view] of seen) if (!view.watch) { dispose(card,view); changed = true; }
+    const onWatch = location.pathname === '/watch';
+    if (onWatch) {
       const watch = watchTarget();
       if (watch && !seen.has(watch.root)) {
         mount(watch.root,watch.id,watch.parent,false,'',true);
@@ -2159,12 +2200,11 @@
         resumeWave = true;
         changed = true;
       }
-      if (changed) refresh();
-      scheduleAuto();
-      scheduleRecovery();
-      return;
     }
-    for (const card of document.querySelectorAll(SELECTOR)) {
+    const candidates = onWatch ? relatedCards(relatedScope()) : [...document.querySelectorAll(SELECTOR)];
+    const eligible = onWatch ? new Set(candidates) : null;
+    for (const [card,view] of seen) if (!view.watch && eligible && !eligible.has(card)) { dispose(card,view); changed = true; }
+    for (const card of candidates) {
       const shortCard = card.matches(SHORT_CARD);
       if (card.parentElement?.closest(shortCard ? SHORT_CARD : SELECTOR) || card.closest('[hidden],[aria-hidden="true"]') || !card.getClientRects().length) continue;
       const media = cardMedia(card), title = media?.link;
@@ -2283,11 +2323,13 @@
     '.yat-box .yat-recap-list{margin:0;padding-inline-start:1.35em;list-style:disc outside;white-space:normal}',
     '.yat-recap-list>.yat-recap-item{display:list-item;margin:0;padding:0;overflow-wrap:anywhere}',
     '.yat-recap-list>.yat-recap-item+.yat-recap-item{margin-block-start:4px}',
-    'ytm-continuation-item-renderer[data-yat-video-held]{display:none!important}',
+    'ytm-continuation-item-renderer[data-yat-video-held],ytd-continuation-item-renderer[data-yat-video-held]{display:none!important}',
     '.yat-load-videos{display:block;box-sizing:border-box;inline-size:calc(100% - 24px);flex:0 0 calc(100% - 24px);grid-column:1/-1;margin:9px 12px;min-block-size:36px;text-align:center}'
   ].join(''));
   document.head.append(css);
   new MutationObserver(records => {
+    if (location.pathname === '/watch' && records.some(r => [...r.addedNodes].some(n =>
+      n.nodeType === 1 && (n.matches(RELATED_CONTINUATION) || n.querySelector(RELATED_CONTINUATION))))) syncVideoFeedGate();
     if (records.some(({target}) => !(target.nodeType === 3 ? target.parentElement : target)?.closest?.('.yat-box'))) scheduleScan();
   }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content','title','aria-label','content-type','video-id']});
   document.addEventListener('yt-navigate-start', () => {
