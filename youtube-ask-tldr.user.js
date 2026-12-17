@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.43
+// @version      0.3.44
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.43';
+  const SCRIPT_VERSION = '0.3.44';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 35000, VIDEO_DEADLINE_MS = 85000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -2043,29 +2043,41 @@
     }
     seen.delete(card);
   }
-  // Gate only the native continuation for the verified mobile video grid.
-  // Never intercept a fetch, an observer belonging to YouTube, or a comment cursor.
+  // Home/Subscriptions/channels use the rich grid. History uses a
+  // sectioned list and mounts the continuation outside individual day groups.
+  // Keep both scoped to video lists; never gate comment/playlist cursors.
   const MOBILE_VIDEO_CONTINUATION =
     'div.rich-grid-renderer-contents > ytm-continuation-item-renderer.YtmContinuationItemRendererHost';
+  const HISTORY_CONTINUATION =
+    'ytm-section-list-renderer ytm-continuation-item-renderer,ytm-browse ytm-continuation-item-renderer';
+  const HISTORY_CARD =
+    'ytm-video-with-context-renderer,ytm-video-renderer,ytm-compact-video-renderer,ytm-media-item,yt-lockup-view-model';
   const FEED_HOLD = 'data-yat-video-held';
   let feedGate = null;
+  function isHistoryFeed() { return /^\/feed\/history\/?$/.test(location.pathname); }
   function isVideoFeedPage() {
     return !navigating && location.hostname === 'm.youtube.com' &&
-      (location.pathname === '/' || location.pathname === '/feed/subscriptions' ||
+      (location.pathname === '/' || location.pathname === '/feed/subscriptions' || isHistoryFeed() ||
         /^\/@[^/]+(?:\/videos)?\/?$/.test(location.pathname) ||
         /^\/(?:channel|c|user)\/[^/]+(?:\/videos)?\/?$/.test(location.pathname));
   }
-  function feedVideoCards(grid) {
+  function feedVideoCards(grid, history = isHistoryFeed()) {
+    if (history) return [...grid.querySelectorAll(HISTORY_CARD)].filter(card =>
+      !card.parentElement?.closest(HISTORY_CARD) && card.querySelector('a[href*="/watch"],a[href*="/shorts/"]'));
     return [...grid.children].filter(x => x.matches('ytm-rich-item-renderer,ytm-video-with-context-renderer,ytm-media-item'));
   }
   function findVideoFeedContinuation() {
     if (!isVideoFeedPage()) return null;
-    const candidates = [...document.querySelectorAll(MOBILE_VIDEO_CONTINUATION)].filter(x => {
-      const grid = x.parentElement;
-      return x.isConnected && grid?.matches('div.rich-grid-renderer-contents') &&
-        !grid.closest('[hidden],[aria-hidden="true"]') && grid.getClientRects().length &&
-        x.querySelector(':scope > div.spinner') && feedVideoCards(grid).length;
-    });
+    const history = isHistoryFeed();
+    const candidates = [];
+    for (const sentinel of document.querySelectorAll(history ? HISTORY_CONTINUATION : MOBILE_VIDEO_CONTINUATION)) {
+      if (!sentinel.isConnected || sentinel.closest('[hidden],[aria-hidden="true"],ytm-comment-section-renderer,ytm-comments-entry-point-header-renderer,ytm-engagement-panel-section-list-renderer,ytm-playlist-panel-renderer')) continue;
+      const grid = history ? sentinel.closest('ytm-section-list-renderer,ytm-browse') : sentinel.parentElement;
+      if (!grid || (!history && !grid.matches('div.rich-grid-renderer-contents')) ||
+          !grid.getClientRects().length || (!history && !sentinel.querySelector(':scope > div.spinner')) ||
+          !feedVideoCards(grid,history).length) continue;
+      candidates.push({sentinel,grid,history});
+    }
     return candidates.length === 1 ? candidates[0] : null;
   }
   function clearVideoFeedGate() {
@@ -2088,10 +2100,10 @@
   }
   function releaseVideoFeedPage(gate, event) {
     if (!event.isTrusted || gate !== feedGate || gate.released || !isVideoFeedPage() ||
-        gate.page !== location.href || findVideoFeedContinuation() !== gate.sentinel) return;
+        gate.page !== location.href || findVideoFeedContinuation()?.sentinel !== gate.sentinel) return;
     event.preventDefault();
     event.stopPropagation();
-    gate.baseline = new Set(feedVideoCards(gate.grid));
+    gate.baseline = new Set(feedVideoCards(gate.grid,gate.history));
     gate.released = true;
     gate.button.textContent = 'Loading videos…';
     gate.button.disabled = true;
@@ -2105,7 +2117,8 @@
   }
   function syncVideoFeedGate() {
     if (!isVideoFeedPage() || (feedGate && feedGate.page !== location.href)) clearVideoFeedGate();
-    const sentinel = findVideoFeedContinuation(), grid = sentinel?.parentElement;
+    const target = findVideoFeedContinuation();
+    const {sentinel,grid,history} = target || {};
     if (!sentinel) {
       // A native response can remove the old continuation before mounting its replacement.
       if (!feedGate?.released || !feedGate.grid.isConnected) clearVideoFeedGate();
@@ -2115,18 +2128,18 @@
       clearVideoFeedGate();
       const button = node('button','yat-button yat-load-videos','Load more videos');
       button.type = 'button';
-      const gate = {page:location.href,grid,sentinel,button,released:false,baseline:null,
+      const gate = {page:location.href,grid,sentinel,button,history,released:false,baseline:null,
         observer:new MutationObserver(syncVideoFeedGate)};
       feedGate = gate;
       button.addEventListener('click',event => releaseVideoFeedPage(gate,event));
-      gate.observer.observe(grid,{childList:true});
+      gate.observer.observe(grid,{childList:true,subtree:history});
     }
     const gate = feedGate;
     if (gate.sentinel !== sentinel) {
       gate.sentinel.removeAttribute(FEED_HOLD);
       gate.sentinel = sentinel;
       stopVideoFeedLoad(gate);
-    } else if (gate.released && feedVideoCards(grid).some(card => !gate.baseline.has(card))) {
+    } else if (gate.released && feedVideoCards(grid,gate.history).some(card => !gate.baseline.has(card))) {
       // Some native feeds keep the same continuation host after appending a batch.
       stopVideoFeedLoad(gate);
     }
