@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.41
+// @version      0.3.42
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.40';
+  const SCRIPT_VERSION = '0.3.42';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 35000, VIDEO_DEADLINE_MS = 85000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -784,7 +784,7 @@
       view.deepLabel.textContent = extraText ? recapLabel(expanded.provider === 'qwen-phone' ? 'Selected quotes from next comments' : 'Next comments',expanded) : '';
       renderRecapBody(view.deepBody,extraText,view.mobileFeed);
       view.deepButton.setAttribute('aria-expanded', String(!!extraText));
-      if (view.detailSelect) view.detailSelect.value = detailLevel();
+      if (view.watchCommentDetail) updateDetailGroup(view.watchCommentDetail,level);
       if (view.modelButton) {
         const lite = forceFlashLite();
         view.modelButton.hidden = !summary && !extraText && !setup && !(view.watch && enabled && key);
@@ -1971,20 +1971,7 @@
     deepSection.append(deepLabel, deepBody);
     deepButton.type = 'button';
     deepButton.hidden = true;
-    let detailSelect;
-    if (watch) {
-      detailSelect = node('select','yat-detail');
-      detailSelect.setAttribute('aria-label','Comment recap detail');
-      for (const [value,preset] of Object.entries(LEVELS)) {
-        const option = node('option','',preset.label);
-        option.value = value;
-        detailSelect.append(option);
-      }
-      detailSelect.value = detailLevel();
-      detailSelect.addEventListener('change',event => {
-        if (event.isTrusted) setDetail(detailSelect.value);
-      });
-    }
+    const watchCommentDetail = watch ? makeDetailGroup('Comment recap detail',setDetail) : null;
     const modelButton = node('button','yat-button yat-model','Hydrogen first');
     modelButton.type = 'button';
     modelButton.addEventListener('click',event => {
@@ -2011,7 +1998,7 @@
     commentDetailStatus.setAttribute('role','status');
     commentDetailStatus.hidden = true;
     videoSection.append(videoLabel,videoDetail,videoBody,videoButton,videoNote);
-    const view = { id, card, box, label, body, button, deepButton, deepSection, deepLabel, deepBody, note, short, title, watch, mobileFeed:Boolean(mobileRow), detailSelect, modelButton, videoSection, videoButton, videoLabel, videoBody, videoNote, videoDetail, commentDetail, commentDetailStatus, expanded:openExtra.has(id) };
+    const view = { id, card, box, label, body, button, deepButton, deepSection, deepLabel, deepBody, note, short, title, watch, mobileFeed:Boolean(mobileRow), watchCommentDetail, modelButton, videoSection, videoButton, videoLabel, videoBody, videoNote, videoDetail, commentDetail, commentDetailStatus, expanded:openExtra.has(id) };
     videoButton.addEventListener('click',event => {
       event.preventDefault();
       event.stopPropagation();
@@ -2022,8 +2009,8 @@
       event.stopPropagation();
       if (event.isTrusted && ((view.expanded && cache(view.id,DEEP_CACHE)) || !retryRecap(view,true))) void runDeeper(view);
     });
-    if (detailSelect) box.append(detailSelect);
     box.append(modelButton,label);
+    if (watchCommentDetail) box.append(watchCommentDetail);
     if (commentDetail) box.append(commentDetail,commentDetailStatus);
     box.append(body,deepSection,button,deepButton,note,videoSection);
     let record = listeners.get(id);
@@ -2259,7 +2246,6 @@
     '.yat-deeper{margin-top:4px}',
     '.yat-model{float:inline-end;margin:0 0 3px 6px;padding:3px 7px;min-block-size:24px;font-size:11px}',
     '.yat-watch{margin:8px 0;display:flow-root}',
-    '.yat-detail{float:inline-end;margin:0 0 3px 8px;padding:1px 4px;font:inherit;color:inherit;background:transparent;border:1px solid #80868b88;border-radius:5px;max-width:45%}',
     '.yat-detail-group{clear:both;display:flex;flex-wrap:wrap;gap:4px;margin:4px 0 6px}', 
     '.yat-detail-group .yat-button{min-block-size:30px;touch-action:manipulation}', 
     '.yat-detail-group .yat-button[aria-pressed="true"]{outline:1px solid currentColor;outline-offset:-2px}', 
