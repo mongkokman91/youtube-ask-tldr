@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.47
+// @version      0.3.48
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -41,7 +41,7 @@
   const REQUEST_MS = 18000, MAX_VIDEOS = 3;
   const API = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   // Both Gemini models are available on Google's Free Tier when using a Free Tier key.
-  const HYDROGEN_MODEL = 'gemini-4-hydrogen', MODEL = 'gemini-3.5-flash-lite';
+  const HELIUM_MODEL = 'gemini-helium', MODEL = 'gemini-3.5-flash-lite';
   const VIDEO_RESERVE_MODEL = 'gemini-3.8-flash';
   const BACKUP_API = 'https://openrouter.ai/api/v1/chat/completions';
   const FREE_BACKUPS = [
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.44';
+  const SCRIPT_VERSION = '0.3.48';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 35000, VIDEO_DEADLINE_MS = 85000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -92,9 +92,9 @@
       summary:{type:'string', description:'Short takeaways in the requested detail level, strongest first, one per line. Keep specifics and attribution. Empty when not grounded.'}
     }, required:['grounded','summary']
   }};
-  const serviceRetries = [], starts = [], hydrogenStarts = [], pending = new Map(), retryable = new Map();
+  const serviceRetries = [], starts = [], heliumStarts = [], pending = new Map(), retryable = new Map();
   let pendingTimer;
-  const WINDOW_MS = 61000, NORMAL_PER_WINDOW = 8, TOTAL_PER_WINDOW = 10, HYDROGEN_PER_WINDOW = 5;
+  const WINDOW_MS = 61000, NORMAL_PER_WINDOW = 8, TOTAL_PER_WINDOW = 10, HELIUM_PER_WINDOW = 5;
   let budgetTimer, waitingForBudget = false;
   function trimWindow(list) {
     while (list.length && Date.now() - list[0] >= WINDOW_MS) list.shift();
@@ -127,7 +127,7 @@
   const BACKUP_KEY = PREFIX + 'qwen-free-key-v1';
   const dayFormat = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'});
   const CHAIN_CONSENT = PREFIX + 'openrouter-fallback-chain-v1';
-  const HYDROGEN_RETRY = PREFIX + 'hydrogen-retry-at-v1';
+  const HELIUM_RETRY = PREFIX + 'helium-retry-at-v1';
   let geminiQuotaDay = '', geminiRetryAfter = 0, backupBlockedUntil = 0, backupStop = null;
   const modelBlockedUntil = new Map();
   function getBackupKey() {
@@ -622,8 +622,8 @@
       const old = getKey();
       GM_setValue(KEY,key);
       if (key !== old) {
-        GM_deleteValue(HYDROGEN_RETRY);
-        hydrogenStarts.length = 0;
+        GM_deleteValue(HELIUM_RETRY);
+        heliumStarts.length = 0;
         videoWaitUntil = 0;
         videoWaitMessage = '';
         videoRouteBackoff.clear();
@@ -657,7 +657,7 @@
     return fallback;
   }
   const RECAP_WRITERS = Object.freeze({
-    hydrogen:'Gemini 4 Hydrogen', 'flash-lite':'Gemini 3.5 Flash-Lite', 'flash-38':'Gemini 3.8 Flash',
+    hydrogen:'Gemini 4 Hydrogen', helium:'Gemini Helium', 'flash-lite':'Gemini 3.5 Flash-Lite', 'flash-38':'Gemini 3.8 Flash',
     'qwen-phone':'Qwen 3.5 4B (on phone)', qwen:'Qwen 3.8 27B (backup)', gemma:'Gemma 4 31B (backup)'
   });
   const PHONE_RECAP_KEY = 'dot-local-comment-model-key-v1';
@@ -788,11 +788,11 @@
       if (view.modelButton) {
         const lite = forceFlashLite();
         view.modelButton.hidden = !summary && !extraText && !setup && !(view.watch && enabled && key);
-        view.modelButton.textContent = lite ? 'Flash-Lite only' : 'Hydrogen first';
-        view.modelButton.title = lite ? 'Switch future recaps to Hydrogen first, with free fallbacks. Saved recaps stay unchanged.' :
+        view.modelButton.textContent = lite ? 'Flash-Lite only' : 'Helium first';
+        view.modelButton.title = lite ? 'Switch future recaps to Helium first, with free fallbacks. Saved recaps stay unchanged.' :
           'Switch future recaps to Flash-Lite only, without other models. Saved recaps stay unchanged.';
-        view.modelButton.setAttribute('aria-label',lite ? 'Flash-Lite only for new recaps. Switch to Hydrogen first.' :
-          'Hydrogen first for new recaps. Switch to Flash-Lite only.');
+        view.modelButton.setAttribute('aria-label',lite ? 'Flash-Lite only for new recaps. Switch to Helium first.' :
+          'Helium first for new recaps. Switch to Flash-Lite only.');
       }
       const firstJob = pending.get(id), next = pendingKey(id,true);
       const firstRetry = !summary && enabled && key && retryable.has(id);
@@ -894,7 +894,7 @@
             try {
               const summary = answer(JSON.parse(body));
               if (summary && !englishRecap(summary)) return fail('The model didn’t return an English comment recap.','wrong-language');
-              return summary ? settle(resolve, {text:summary, count, provider:model === HYDROGEN_MODEL ? 'hydrogen' : 'flash-lite'}) : fail(THIN_COMMENTS, 'ungrounded');
+              return summary ? settle(resolve, {text:summary, count, provider:model === HELIUM_MODEL ? 'helium' : 'flash-lite'}) : fail(THIN_COMMENTS, 'ungrounded');
             } catch { return fail('Gemini returned an unreadable response.', 'invalid'); }
           },
           onerror: () => settle(reject, error('Could not reach Gemini for this video.', 'unavailable')),
@@ -954,7 +954,7 @@
       GM_getValue(videoRecapStorageKey(id,navigator.language,level),null) : null;
     const value = englishRecap(stored?.text) ? stored : legacy;
     if (value?.id !== id || typeof value.language !== 'string' || !/^en(?:-[a-z0-9-]+)?$/i.test(value.language) || !englishRecap(value.text) ||
-        !['hydrogen','flash-lite','flash-38'].includes(value.provider) || !Number.isFinite(value.at) ||
+        !['hydrogen','helium','flash-lite','flash-38'].includes(value.provider) || !Number.isFinite(value.at) ||
         Date.now()-value.at >= VIDEO_RECAP_TTL) return null;
     const text = capVideoRecap(value.text,language,level);
     return text ? {...value,text} : null;
@@ -1082,7 +1082,7 @@
               const summary = answer(JSON.parse(body));
                if (summary && !englishRecap(summary)) return fail('The model didn’t return an English video recap.','wrong-language');
                const text = capVideoRecap(summary,language,level);
-              return text ? settle(resolve,{text,provider:model === MODEL ? 'flash-lite' : model === VIDEO_RESERVE_MODEL ? 'flash-38' : 'hydrogen'}) :
+              return text ? settle(resolve,{text,provider:model === MODEL ? 'flash-lite' : model === VIDEO_RESERVE_MODEL ? 'flash-38' : 'helium'}) :
                 fail('Gemini couldn’t provide a recap from this video.','video-ungrounded');
             } catch { return fail('Gemini returned an incomplete video recap.','video-response'); }
           },
@@ -1098,25 +1098,25 @@
     });
   }
   async function askVideoWithFallback(key,uri,language,current,automatic,deadline,level) {
-    const models = forceFlashLite() ? [MODEL] : automatic ? [MODEL,HYDROGEN_MODEL,VIDEO_RESERVE_MODEL] :
-      [HYDROGEN_MODEL,MODEL,VIDEO_RESERVE_MODEL];
+    const models = forceFlashLite() ? [MODEL] : automatic ? [MODEL,HELIUM_MODEL,VIDEO_RESERVE_MODEL] :
+      [HELIUM_MODEL,MODEL,VIDEO_RESERVE_MODEL];
     let nextAt = Infinity;
     const failures = [];
     for (const model of models) {
-      const now = Date.now(), lite = model === MODEL, hydrogen = model === HYDROGEN_MODEL;
+      const now = Date.now(), lite = model === MODEL, helium = model === HELIUM_MODEL;
       if (!current()) throw error('Video recap canceled.','video-canceled');
       if (now < videoWaitUntil) throw error(videoWaitMessage,'video-quota');
       const budget = deadline-now;
       if (budget < 2000) break;
       if (!lite && forceFlashLite()) break;
-      const routeAt = Math.max(videoRouteBackoff.get(model) || 0,lite ? geminiAvailableAt(now) : hydrogen ? hydrogenAvailableAt(now) : now);
+      const routeAt = Math.max(videoRouteBackoff.get(model) || 0,lite ? geminiAvailableAt(now) : helium ? heliumAvailableAt(now) : now);
       if (routeAt > now) { failures.push({kind:'video-cooldown'}); nextAt = Math.min(nextAt,routeAt); continue; }
       trimWindow(starts);
       if (starts.length >= TOTAL_PER_WINDOW) {
         failures.push({kind:'local-budget'}); nextAt = starts[0] + WINDOW_MS + 20; break;
       }
       starts.push(now);
-      if (hydrogen) hydrogenStarts.push(now);
+      if (helium) heliumStarts.push(now);
       const timeout = Math.min(budget,automatic ? 9000 : VIDEO_RECAP_MS);
       try { return await askVideoGemini(key,uri,language,model,timeout,level); }
       catch (err) {
@@ -1285,16 +1285,16 @@
     }
     return high + 1000;
   }
-  function hydrogenBlockedUntil() {
-    const value = GM_getValue(HYDROGEN_RETRY,0);
+  function heliumBlockedUntil() {
+    const value = GM_getValue(HELIUM_RETRY,0);
     return Number.isFinite(value) ? value : 0;
   }
-  function hydrogenAvailableAt(now = Date.now()) {
-    trimWindow(hydrogenStarts);
-    const paced = hydrogenStarts.length >= HYDROGEN_PER_WINDOW ? hydrogenStarts[0] + WINDOW_MS : now;
-    return Math.max(now,hydrogenBlockedUntil(),paced);
+  function heliumAvailableAt(now = Date.now()) {
+    trimWindow(heliumStarts);
+    const paced = heliumStarts.length >= HELIUM_PER_WINDOW ? heliumStarts[0] + WINDOW_MS : now;
+    return Math.max(now,heliumBlockedUntil(),paced);
   }
-  function hydrogenFallbackDelay(err, now = Date.now()) {
+  function heliumFallbackDelay(err, now = Date.now()) {
     if (err?.kind === 'daily') return nextGeminiDay(now) - now;
     if (err?.status === 429) return Math.max(61000,err.delay || 0);
     if ([400,402,403,404].includes(err?.status)) return 5*60000;
@@ -1314,9 +1314,9 @@
     return Math.max(now, backupBlockedUntil, earliestModel);
   }
   function providerWait(comments, backupAt, now = Date.now()) {
-    const hydrogenAt = forceFlashLite() ? Infinity : hydrogenAvailableAt(now);
+    const heliumAt = forceFlashLite() ? Infinity : heliumAvailableAt(now);
     return {kind:'provider-wait', comments, readyAt:Math.max(now + 1500,
-      Math.min(backupAt,geminiAvailableAt(now),hydrogenAt))};
+      Math.min(backupAt,geminiAvailableAt(now),heliumAt))};
   }
   const pendingKey = (id, deeper = false) => deeper ? 'next:' + id : id;
   function offerRetry(item) {
@@ -1434,7 +1434,7 @@
     const now = Date.now();
     const phoneKey = liteOnly ? '' : phoneRecapKey();
     const phoneReady = !!phoneKey && !phoneRecapBusy && Date.now() >= phoneRecapPause;
-    if (!phoneReady && (liteOnly || hydrogenAvailableAt(now) > now) && geminiAvailableAt(now) > now) {
+    if (!phoneReady && (liteOnly || heliumAvailableAt(now) > now) && geminiAvailableAt(now) > now) {
       if (backupKey && backupStop) throw backupStop;
       const available = backupAvailableAt(models,now);
       if (available > now) throw providerWait(recoveryItem?.comments,available,now);
@@ -1481,22 +1481,22 @@
       if (thin && !retryModels.length) throw error(THIN_COMMENTS,'ungrounded');
       throw providerWait(comments,backupAvailableAt(retryModels));
     };
-    // Only Hydrogen-first mode attempts Hydrogen. Its failures do not cool
+    // Only Helium-first mode attempts Helium. Its failures do not cool
     // down Flash-Lite or fetch another comment batch.
     const dispatchTime = Date.now();
-    if (!liteOnly && !forceFlashLite() && hydrogenAvailableAt(dispatchTime) <= dispatchTime) {
-      hydrogenStarts.push(dispatchTime);
+    if (!liteOnly && !forceFlashLite() && heliumAvailableAt(dispatchTime) <= dispatchTime) {
+      heliumStarts.push(dispatchTime);
       try {
-        const value = await askGemini(key,prompt,comments.length,HYDROGEN_MODEL);
+        const value = await askGemini(key,prompt,comments.length,HELIUM_MODEL);
         if (!current()) throw error('Comment recap canceled for this page.','canceled');
         return value;
       } catch (err) {
         if (!current()) throw error('Comment recap canceled for this page.','canceled');
         if (err?.kind !== 'wrong-language') {
-          const failedAt = Date.now(), wait = hydrogenFallbackDelay(err,failedAt);
+          const failedAt = Date.now(), wait = heliumFallbackDelay(err,failedAt);
           if (!wait) throw err;
           const until = failedAt + wait;
-          if (until > hydrogenBlockedUntil()) GM_setValue(HYDROGEN_RETRY,until);
+          if (until > heliumBlockedUntil()) GM_setValue(HELIUM_RETRY,until);
         }
       }
     }
@@ -1978,7 +1978,7 @@
     deepButton.hidden = true;
     const chooseComment = level=>void chooseCommentLevel(view,level);
     const watchCommentDetail = watch ? makeDetailGroup('Comment recap detail',chooseComment) : null;
-    const modelButton = node('button','yat-button yat-model','Hydrogen first');
+    const modelButton = node('button','yat-button yat-model','Helium first');
     modelButton.type = 'button';
     modelButton.addEventListener('click',event => {
       event.preventDefault();
@@ -2272,8 +2272,8 @@
     clearCooldown();
     resetPending();
     GM_deleteValue(KEY);
-    GM_deleteValue(HYDROGEN_RETRY);
-    hydrogenStarts.length = 0;
+    GM_deleteValue(HELIUM_RETRY);
+    heliumStarts.length = 0;
     videoWaitUntil = 0;
     videoWaitMessage = '';
     GM_setValue(AUTO, false);
