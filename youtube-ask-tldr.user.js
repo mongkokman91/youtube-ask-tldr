@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.51
+// @version      0.3.52
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.51';
+  const SCRIPT_VERSION = '0.3.52';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 60000, VIDEO_EXTENDED_MS = 90000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), videoProgress = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -784,14 +784,15 @@
     return prefix + ' · ' + record.count + ' top ' + (record.count === 1 ? 'comment' : 'comments') +
       (writer ? ' · Written by ' + writer : '');
   }
+  function commentLevelFor(view) { return view.commentLevel || (view.commentDetail ? 'short' : detailLevel()); }
   function status(id, first = firstUncachedView()) {
     for (const view of listeners.get(id)?.views || []) {
       if (!liveView(view)) { view.box.hidden = true; continue; }
       const picker = view.watchCommentDetail || view.commentDetail;
-      const level = view.commentLevel || (view.commentDetail ? 'short' : detailLevel());
+      const level = commentLevelFor(view);
       const selected = cache(id,CACHE,level);
       const cached = selected || (picker ? cache(id,CACHE,'short') : null);
-      const expanded = view.expanded ? cache(id,DEEP_CACHE,view.commentDetail ? 'short' : detailLevel()) : null;
+      const expanded = view.expanded ? cache(id,DEEP_CACHE,level) : null;
       const quoted = cached?.provider === 'qwen-phone';
       const savedSummary = cached ? (quoted ? cached.text : takeawayText(cached.text)) : '';
       const oldThin = thinRecapText(savedSummary);
@@ -815,7 +816,7 @@
       const savedExtra = expanded ? (quotedExtra ? expanded.text : takeawayText(expanded.text)) : '';
       const extraText = thinRecapText(savedExtra) ? '' : savedExtra;
       view.deepSection.hidden = !extraText;
-      view.deepLabel.textContent = extraText ? recapLabel(expanded.provider === 'qwen-phone' ? 'Selected quotes from next comments' : 'Next comments',expanded) : '';
+      view.deepLabel.textContent = extraText ? recapLabel(expanded.provider === 'qwen-phone' ? 'Selected quotes from next comments' : 'Next comments · ' + LEVELS[level].label,expanded) : '';
       renderRecapBody(view.deepBody,extraText,quotedExtra);
       view.deepButton.setAttribute('aria-expanded', String(!!extraText));
       if (view.modelButton) {
@@ -1426,7 +1427,7 @@
     if (!job) return false;
     if (navigating || pause || !autoEnabled() || !getKey() || !liveView(view) || job.page !== location.href || job.title !== view.title ||
         inFlight.has(view.id) || pending.has(key)) return true;
-    if (cache(view.id,deeper ? DEEP_CACHE : CACHE)) return false;
+    if (deeper ? cache(view.id,DEEP_CACHE,commentLevelFor(view)) : cache(view.id)) return false;
     retryable.delete(key);
     const now = Date.now();
     putPending({...job,manual:true,attempt:0,readyAt:now,expires:now + 26*3600000});
@@ -1637,7 +1638,7 @@
     let wake = Infinity;
     for (const [queueId, item] of pending) {
       const id = item.id || queueId;
-      if (item.page !== page || cache(id,item.deeper ? DEEP_CACHE : CACHE)) { pending.delete(queueId); status(id); continue; }
+      if (item.page !== page || (!item.deeper && cache(id))) { pending.delete(queueId); status(id); continue; }
       if (now >= item.expires) {
         pending.delete(queueId);
         if (item.providerWait) offerRetry(item);
@@ -1714,13 +1715,14 @@
     }
   }
   async function runDeeper(view, previous = null) {
-    const {id} = view, key = getKey(), page = location.href, level = detailLevel();
+    const {id} = view, key = getKey(), page = location.href;
+    const selectedLevel = () => commentLevelFor(view), level = selectedLevel();
     const current = () => view.box?.isConnected && liveView(view) && location.href === page &&
-      level === detailLevel() && key === getKey() && !!key && autoEnabled() && !navigating;
+      level === selectedLevel() && key === getKey() && !!key && autoEnabled() && !navigating;
     if (!current() || inFlight.has(id) || deepWaiting.has(id) || (!previous && pending.has(pendingKey(id,true)))) return;
     view.deepNote = '';
-    const expanded = cache(id, DEEP_CACHE);
-    if (view.expanded) {
+    const expanded = cache(id,DEEP_CACHE,level);
+    if (view.expanded && !previous) {
       setExpanded(view,false);
       if (expanded) { status(id); return; }
     }
@@ -1756,7 +1758,7 @@
       started = true;
       view.deepBusy = true;
       status(id);
-      const value = await request(view,key,page,previous,true,level);
+      const value = await request(view,key,page,previous,true,level,selectedLevel);
       if (!current()) return;
       saveRecap(DEEP_CACHE,id,value,level);
       retryable.delete(pendingKey(id,true));
@@ -2091,14 +2093,15 @@
     deepButton.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
-      if (event.isTrusted && ((view.expanded && cache(view.id,DEEP_CACHE)) || !retryRecap(view,true))) void runDeeper(view);
+      if (event.isTrusted && ((view.expanded && cache(view.id,DEEP_CACHE,commentLevelFor(view))) || !retryRecap(view,true))) void runDeeper(view);
     });
     box.append(modelButton,label);
     if (watchCommentDetail || commentDetail) box.append(watchCommentDetail || commentDetail,commentDetailStatus);
     box.append(body,deepSection,button,deepButton,note,videoSection);
     let record = listeners.get(id);
     if (!record) {
-      const handles = Object.keys(LEVELS).map(level => GM_addValueChangeListener(recapNamespace(CACHE,level) + id, () => status(id)));
+      const handles = [CACHE,DEEP_CACHE].flatMap(namespace => Object.keys(LEVELS).map(level =>
+        GM_addValueChangeListener(recapNamespace(namespace,level) + id, () => status(id))));
       record = {views:new Set(),handles};
       listeners.set(id, record);
     }
