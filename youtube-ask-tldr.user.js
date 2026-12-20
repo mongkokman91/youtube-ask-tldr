@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.50
+// @version      0.3.51
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.50';
+  const SCRIPT_VERSION = '0.3.51';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 60000, VIDEO_EXTENDED_MS = 90000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), videoProgress = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -1012,8 +1012,10 @@
   function videoRecapItems(text, level) {
     const max = level === 'short' ? 2 : level === 'balanced' ? 3 : 5;
     const explicit = text.split(/\r?\n|\s+[•●▪]\s+/u)
-      .map(part => paragraph(part).replace(/^[•●▪]\s*/u,'')).filter(Boolean);
-    if (explicit.length > 1) return [...explicit.slice(0,max-1),explicit.slice(max-1).join(' ')];
+      .map(part => paragraph(part).replace(/^[•●▪]\s*/u,'').replace(/^[\p{Cf}\s]+|[\p{Cf}\s]+$/gu,''))
+      .filter(part => /[\p{L}\p{N}]/u.test(part));
+    if (explicit.length > 1)
+      return explicit.length <= max ? explicit : [...explicit.slice(0,max-1),explicit.slice(max-1).join(' ')];
     const line = explicit[0];
     if (!line) return [];
     let sentences;
