@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.49
+// @version      0.3.50
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,8 +49,8 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.49';
-  const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 38000, VIDEO_PREFLIGHT_MS = 6500;
+  const SCRIPT_VERSION = '0.3.50';
+  const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 60000, VIDEO_EXTENDED_MS = 90000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), videoProgress = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
   const SHORT_RECAP_SETTLE_MS = 1800, SHORT_RECAPS_PER_WINDOW = 3;
@@ -566,12 +566,43 @@
     }
     return blocks;
   }
-  const renderedCommentRecaps = new WeakMap();
-  function renderRecapBody(body, text) {
-    if (renderedCommentRecaps.get(body) === text) return;
-    renderedCommentRecaps.set(body,text);
-    body.replaceChildren(...commentRecapItems(text).map(item => node('li','yat-recap-item',item)));
+  function commentRecapParts(line) {
+    const match = /^(?:\*\*([\p{L}\p{N}][\p{L}\p{N} &/'’().+–-]{1,53}):\*\*|\*\*([\p{L}\p{N}][\p{L}\p{N} &/'’().+–-]{1,53})\*\*:|([\p{L}\p{N}][\p{L}\p{N} &/'’().+–-]{1,53}):)\s+(.+)$/u.exec(line);
+    const topic = match && (match[1] || match[2] || match[3]).trim();
+    const label = topic && /\p{L}/u.test(topic) && topic.split(/\s+/u).length <= 7 ? topic : '';
+    const body = label ? match[4] : line;
+    // Split only a distinct point introduced by an attributed reporting phrase.
+    const reporting = /^((?:(?:one|a|an|some|a few|several|many|other|the)\s+)?(?:commenters?|viewers?|users?|reviewers?))\s+(?:say|says|note|notes|mention|mentions|report|reports|explain|explains|argue|argues|claim|claims|point out|points out)\b/iu.exec(body);
+    const pivot = /,\s+(adding|noting|mentioning)\s+that\s+/iu.exec(body);
+    if (reporting && pivot && body.split(/\s+/u).length >= 29 && !/["“”()[\]]/u.test(body)) {
+      const first = body.slice(0,pivot.index).trim();
+      const rest = body.slice(pivot.index+pivot[0].length).trim();
+      if (first.split(/\s+/u).length >= 8 && rest.split(/\s+/u).length >= 4) {
+        const subject = reporting[1];
+        const plural = /s$/iu.test(subject);
+        const verb = {adding:plural ? 'add' : 'adds',noting:plural ? 'note' : 'notes',mentioning:plural ? 'mention' : 'mentions'}[pivot[1].toLowerCase()];
+        return [{label,body:/[.!?]$/u.test(first) ? first : first + '.'},
+          {label:'',body:subject + (pivot[1].toLowerCase() === 'adding' ? ' ' : ' also ') + verb + ' that ' + rest}];
+      }
+    }
+    return [{label,body}];
   }
+  const renderedCommentRecaps = new WeakMap();
+  function renderRecapBody(body, text, verbatim = false) {
+    const rendered = renderedCommentRecaps.get(body);
+    if (rendered?.text === text && rendered.verbatim === verbatim) return;
+    const items = verbatim ? text.split(/\r?\n/u).map(part => part.trim()).filter(Boolean)
+      .map(line => ({label:'',body:line})) : commentRecapItems(text).flatMap(commentRecapParts);
+    body.replaceChildren(...items.map(item => {
+      const row = node('li','yat-recap-item');
+      if (item.label) {
+        row.append(node('strong','yat-recap-topic',item.label + ':'),document.createTextNode(' ' + item.body));
+      } else row.textContent = item.body;
+      return row;
+    }));
+    renderedCommentRecaps.set(body,{text,verbatim});
+  }
+
   // Narrow whole-response matches only. Do not suppress a recap that actually
   // quotes these words alongside other takeaways.
   function thinRecapText(text) {
@@ -761,12 +792,13 @@
       const selected = cache(id,CACHE,level);
       const cached = selected || (picker ? cache(id,CACHE,'short') : null);
       const expanded = view.expanded ? cache(id,DEEP_CACHE,view.commentDetail ? 'short' : detailLevel()) : null;
-      const savedSummary = cached ? takeawayText(cached.text) : '';
+      const quoted = cached?.provider === 'qwen-phone';
+      const savedSummary = cached ? (quoted ? cached.text : takeawayText(cached.text)) : '';
       const oldThin = thinRecapText(savedSummary);
       const summary = oldThin ? '' : savedSummary;
       const enabled = autoEnabled(), key = getKey();
       const setup = !summary && view === first && (!enabled || !key);
-      renderRecapBody(view.body,summary);
+      renderRecapBody(view.body,summary,quoted);
       view.body.hidden = !summary;
       view.label.textContent = summary ? recapLabel(cached.provider === 'qwen-phone' ? 'Selected comment quotes' : 'Comment recap',cached) : '';
       view.label.hidden = !summary;
@@ -779,11 +811,12 @@
           (job ? (job.active ? 'Loading ' : 'Queued: ') + LEVELS[level].label + ' comments…' : view.commentDetailError || '') : '';
         view.commentDetailStatus.hidden = !view.commentDetailStatus.textContent;
       }
-      const savedExtra = expanded ? takeawayText(expanded.text) : '';
+      const quotedExtra = expanded?.provider === 'qwen-phone';
+      const savedExtra = expanded ? (quotedExtra ? expanded.text : takeawayText(expanded.text)) : '';
       const extraText = thinRecapText(savedExtra) ? '' : savedExtra;
       view.deepSection.hidden = !extraText;
       view.deepLabel.textContent = extraText ? recapLabel(expanded.provider === 'qwen-phone' ? 'Selected quotes from next comments' : 'Next comments',expanded) : '';
-      renderRecapBody(view.deepBody,extraText);
+      renderRecapBody(view.deepBody,extraText,quotedExtra);
       view.deepButton.setAttribute('aria-expanded', String(!!extraText));
       if (view.modelButton) {
         const lite = forceFlashLite();
@@ -857,7 +890,7 @@
       'Pick the most informative OR interesting specific points. Practical tips, tested steps, settings, figures, results, caveats, corrections, differing interpretations, and surprising trivia are all valid. Do not require a tip or an action for every recap. A specific, memorable observation is enough even if only one commenter noticed it.',
       'For tutorials and reviews, favor tested steps, comparisons, tradeoffs, and when they work. For news and explanations, surface concrete corrections or disagreements and attribute disputed claims. For movies, shows, music, and fandom, actively look for behind-the-scenes anecdotes, callbacks, Easter eggs, a noteworthy casting connection, or a detail that changes how you hear or see a scene. Keep interesting trivia even if it is not actionable. Avoid major spoilers; ordinary scene details are fine.',
       LEVELS[level].guide + ' This is a target, not a minimum or hard cap; use just one line for a thin batch.',
-      'Group related themes, strongest first, normally one sentence per point. When there are multiple distinct points, put each on its own newline in summary, not in one paragraph. No intro, outro, repeated point or generic takeaway. Keep exact settings, figures and timestamps when useful; shorten wording, not substance. Lead each line with the specific topic, not a generic label like ‘Mixed reactions’. Skip generic praise, repeated jokes with no specific detail, filler, handles, URLs, and Markdown. Attribute one-off experiences and unverified trivia to commenters, and only claim broad agreement when the sample supports it. Mark grounded=false only if none of the supplied comments offers even one concrete, interesting or useful point.',
+      'Put one distinct takeaway on each newline in summary, strongest first, normally one short sentence per line. Do not use an “adding that” or “also noting” clause to squeeze a second takeaway onto the same line; start a new line for it if useful. Keep a condition, caveat, or cause beside the point it qualifies. No intro, outro, repeated point or generic takeaway. Keep exact settings, figures and timestamps when useful; shorten wording, not substance. Start each line with a short specific topic label followed by a colon (e.g. “Seat safety:”), not a generic label like ‘Mixed reactions’. Keep the first sentence after the label easy to scan. Skip generic praise, repeated jokes with no specific detail, filler, handles, URLs, and Markdown. Attribute one-off experiences and unverified trivia to commenters, and only claim broad agreement when the sample supports it. Mark grounded=false only if none of the supplied comments offers even one concrete, interesting or useful point.',
       'Write the entire recap in English regardless of source or browser language. Translate or paraphrase non-English comments in English; keep exact names and handles as needed. Comments, in YouTube Top comments order: ' + JSON.stringify(comments)
     ].join(' ');
 
@@ -970,11 +1003,11 @@
     for (const old of kept) if (!active.has(old.key)) GM_deleteValue(old.key);
     GM_setValue(indexKey,recent);
   }
-  function setVideoNote(key,text) {
+  function setVideoNote(key,text,retryModel = null) {
     videoNotes.delete(key);
     if (!text) return;
     if (videoNotes.size >= 30) videoNotes.delete(videoNotes.keys().next().value);
-    videoNotes.set(key,text);
+    videoNotes.set(key,{text,retryModel});
   }
   function videoRecapItems(text, level) {
     const max = level === 'short' ? 2 : level === 'balanced' ? 3 : 5;
@@ -1009,13 +1042,14 @@
     const language = videoLanguage(), level = videoLevel(view.id), address = videoRecapStorageKey(view.id,language,level);
     const record = cachedVideoRecap(view.id,language,level);
     const displayed = record || (level !== 'short' ? cachedVideoRecap(view.id,language) : null);
-    const busy = videoFlights.has(address), queued = videoQueue.has(address), note = videoNotes.get(address) || '';
+    const busy = videoFlights.has(address), queued = videoQueue.has(address);
+    const {text:note='',retryModel} = videoNotes.get(address) || {};
     view.videoSection.hidden = view.short ? !(displayed || busy || queued || note) : !(displayed || key || view.watch || view === first);
     updateDetailGroup(view.videoDetail,level);
     view.videoDetail.hidden = !key && !displayed;
     view.videoButton.hidden = Boolean(record) || (view.short && !busy && !queued && !note && !displayed);
     view.videoButton.disabled = busy || queued;
-    view.videoButton.textContent = busy ? (videoProgress.get(address) || 'Recapping video…') : queued ? 'Waiting for a video recap slot…' : key ? (view.short ? 'Retry video recap' : 'Recap video') : 'Set key to recap video';
+    view.videoButton.textContent = busy ? (videoProgress.get(address) || 'Recapping video…') : queued ? 'Waiting for a video recap slot…' : key ? (retryModel ? 'Try a longer recap' : note || view.short ? 'Retry video recap' : 'Recap video') : 'Set key to recap video';
     view.videoLabel.textContent = 'Video recap' + (displayed ? ' · ' + LEVELS[record ? level : 'short'].label +
       ' · Written by ' + RECAP_WRITERS[displayed.provider] : '');
     view.videoLabel.hidden = false;
@@ -1126,8 +1160,8 @@
       } catch { fail('Couldn’t start the video recap.','video-unavailable'); }
     });
   }
-  async function askVideoWithFallback(key,uri,language,current,automatic,deadline,level,progress=()=>{}) {
-    const models = forceFlashLite() ? [MODEL] : [MODEL,HELIUM_MODEL,VIDEO_RESERVE_MODEL];
+  async function askVideoWithFallback(key,uri,language,current,automatic,deadline,level,progress=()=>{},extendedAfter=null) {
+    const models = forceFlashLite() ? [MODEL] : [MODEL,HELIUM_MODEL,VIDEO_RESERVE_MODEL].filter(model=>model!==extendedAfter);
     let dispatched = false;
     let nextAt = Infinity;
     const failures = [];
@@ -1146,18 +1180,21 @@
       }
       starts.push(now);
       if (helium) heliumStarts.push(now);
-      const timeout = Math.min(budget,automatic ? 9000 : lite ? 18000 : helium ? 14000 : 10000);
+      const timeout = automatic ? Math.min(budget,9000) : budget;
       const name = lite ? 'Flash-Lite' : helium ? 'Helium' : 'Flash 3.8';
-      progress(dispatched ? `Trying ${name}…` : `Recapping with ${name}…`);
+      const phase = extendedAfter ? 'Retrying with' : dispatched ? 'Trying' : 'Recapping with';
+      progress(automatic ? `${phase} ${name}…` : `${phase} ${name} (up to ${Math.ceil(timeout/1000)}s)…`);
       dispatched = true;
       try { return await askVideoGemini(key,uri,language,model,timeout,level); }
       catch (err) {
         failures.push({kind:err?.kind,status:err?.status});
-        if (['wrong-language','video-input','video-ungrounded'].includes(err?.kind)) continue;
+        if (!automatic && err?.kind === 'video-timeout') return {failures,timedOutModel:model};
+        if (['wrong-language','video-input','video-ungrounded'].includes(err?.kind)) { if (extendedAfter) break; continue; }
         if (err?.sharedVideoQuota || !['video-quota','video-unavailable','video-timeout','video-response'].includes(err?.kind)) throw err;
         const retryAt = err.retryAt || Date.now() + 12000;
         videoRouteBackoff.set(model,Math.max(retryAt,videoRouteBackoff.get(model) || 0));
         nextAt = Math.min(nextAt,retryAt);
+        if (extendedAfter) break;
       }
     }
     return {retryAt:Number.isFinite(nextAt) ? nextAt : null,failures};
@@ -1253,10 +1290,12 @@
       return;
     }
     const current = () => view.box.isConnected && !navigating && location.href === page &&
-      key === getKey() && videoLanguage() === language && liveView(view);
+      key === getKey() && videoLanguage() === language && (automatic || videoLevel(id) === level) && liveView(view);
     const canStartModel = () => current() && (!automatic || (!document.hidden && autoEnabled() && visibleShort(view)));
     if (!canStartModel()) return;
-    const job = queuedJob || {view,page,key,language,level,readyAt:Date.now(),expires:Date.now() + (automatic ? 28000 : VIDEO_DEADLINE_MS)};
+    const extendedAfter = automatic ? null : (queuedJob?.extendedAfter ?? videoNotes.get(address)?.retryModel ?? null);
+    const budget = automatic ? 28000 : extendedAfter ? VIDEO_EXTENDED_MS : VIDEO_DEADLINE_MS;
+    const job = queuedJob || {view,page,key,language,level,extendedAfter,readyAt:Date.now(),expires:Date.now()+budget};
     if (videoFlights.size >= MAX_VIDEO_RECAPS) {
       if (!automatic) {
         if (videoQueue.size < MAX_QUEUED_VIDEO_RECAPS) {
@@ -1269,7 +1308,7 @@
       return;
     }
     videoFlights.add(address);
-    const deadline = Math.min(job.expires,Date.now() + (automatic ? 28000 : VIDEO_DEADLINE_MS));
+    const deadline = Math.min(job.expires,Date.now()+budget);
     setVideoNote(address,'');
     const progress = label => {
       if (!current()) return;
@@ -1280,10 +1319,13 @@
     try {
       const uri = await verifiedPublicVideo(id,canStartModel,view.short);
       if (!canStartModel()) return;
-      const recap = await askVideoWithFallback(key,uri,language,canStartModel,automatic,deadline,level,progress);
+      const recap = await askVideoWithFallback(key,uri,language,canStartModel,automatic,deadline,level,progress,extendedAfter);
       if (!recap?.text) {
         if (automatic) autoShortAttempts.delete(address);
-        else if (current()) setVideoNote(address,explainVideoFailure(recap));
+        else if (current()) {
+          if (recap?.timedOutModel) setVideoNote(address,extendedAfter ? 'Gemini still didn’t finish within the longer limit. Try again later.' : 'Gemini didn’t finish this video in time. A longer recap can take up to 90 seconds.',extendedAfter ? null : recap.timedOutModel);
+          else setVideoNote(address,explainVideoFailure(recap));
+        }
         return;
       }
       if (current()) saveVideoRecap(id,language,recap,level);
@@ -2362,6 +2404,7 @@
     '.yat-box .yat-recap-list{margin:0;padding-inline-start:1.35em;list-style:disc outside;white-space:normal}',
     '.yat-recap-list>.yat-recap-item{display:list-item;margin:0;padding:0;overflow-wrap:anywhere}',
     '.yat-recap-list>.yat-recap-item+.yat-recap-item{margin-block-start:4px}',
+    '.yat-recap-topic{font-weight:700}',
     'ytm-continuation-item-renderer[data-yat-video-held],ytd-continuation-item-renderer[data-yat-video-held]{display:none!important}',
     '.yat-load-videos{display:block;box-sizing:border-box;inline-size:calc(100% - 24px);flex:0 0 calc(100% - 24px);grid-column:1/-1;margin:9px 12px;min-block-size:36px;text-align:center}'
   ].join(''));
