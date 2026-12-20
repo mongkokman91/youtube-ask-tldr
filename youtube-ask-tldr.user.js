@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.48
+// @version      0.3.49
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,10 +49,10 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.48';
-  const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_RECAP_MS = 35000, VIDEO_DEADLINE_MS = 85000, VIDEO_PREFLIGHT_MS = 6500;
+  const SCRIPT_VERSION = '0.3.49';
+  const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 38000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
-  const videoNotes = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
+  const videoNotes = new Map(), videoProgress = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
   const SHORT_RECAP_SETTLE_MS = 1800, SHORT_RECAPS_PER_WINDOW = 3;
   const MAX_VIDEO_RECAPS = 2, MAX_QUEUED_VIDEO_RECAPS = 8;
   const shortAutoStarts = [], videoFlights = new Set(), videoQueue = new Map();
@@ -788,11 +788,11 @@
       if (view.modelButton) {
         const lite = forceFlashLite();
         view.modelButton.hidden = !summary && !extraText && !setup && !(view.watch && enabled && key);
-        view.modelButton.textContent = lite ? 'Flash-Lite only' : 'Helium first';
-        view.modelButton.title = lite ? 'Switch future recaps to Helium first, with free fallbacks. Saved recaps stay unchanged.' :
+        view.modelButton.textContent = lite ? 'Flash-Lite only' : 'Helium for comments';
+        view.modelButton.title = lite ? 'Switch back to Helium first for comments and Flash-Lite first for video. Saved recaps stay unchanged.' :
           'Switch future recaps to Flash-Lite only, without other models. Saved recaps stay unchanged.';
-        view.modelButton.setAttribute('aria-label',lite ? 'Flash-Lite only for new recaps. Switch to Helium first.' :
-          'Helium first for new recaps. Switch to Flash-Lite only.');
+        view.modelButton.setAttribute('aria-label',lite ? 'Flash-Lite only for new recaps. Switch to Helium for comments and Flash-Lite first for video.' :
+          'Helium first for comments; Flash-Lite first for video. Switch to Flash-Lite only.');
       }
       const firstJob = pending.get(id), next = pendingKey(id,true);
       const firstRetry = !summary && enabled && key && retryable.has(id);
@@ -914,7 +914,7 @@
   }
   function capVideoRecap(input, language, level = 'short', segmenter = Intl.Segmenter) {
     const limit = VIDEO_LEVELS[level];
-    const text = level === 'short' ? paragraph(input) : takeawayText(input);
+    const text = takeawayText(input);
     if (!text || thinRecapText(text)) return '';
     let words;
     if (typeof segmenter === 'function') {
@@ -976,6 +976,35 @@
     if (videoNotes.size >= 30) videoNotes.delete(videoNotes.keys().next().value);
     videoNotes.set(key,text);
   }
+  function videoRecapItems(text, level) {
+    const max = level === 'short' ? 2 : level === 'balanced' ? 3 : 5;
+    const explicit = text.split(/\r?\n|\s+[•●▪]\s+/u)
+      .map(part => paragraph(part).replace(/^[•●▪]\s*/u,'')).filter(Boolean);
+    if (explicit.length > 1) return [...explicit.slice(0,max-1),explicit.slice(max-1).join(' ')];
+    const line = explicit[0];
+    if (!line) return [];
+    let sentences;
+    try {
+      sentences = [...new Intl.Segmenter('en',{granularity:'sentence'}).segment(line)]
+        .map(part => part.segment.trim()).filter(Boolean);
+    } catch { return [line]; }
+    const blocks = [];
+    for (const sentence of sentences) {
+      const prior = blocks.at(-1) || '';
+      const dependent = /^(?:and|also|but|then|because|however|it|its|they|their|he|his|she|her|this|that|these|those)\b/iu.test(sentence);
+      const abbrev = /(?:\b(?:Mr|Ms|Mrs|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e)\.|(?:\b[A-Z]\.){2,})$/u.test(prior);
+      if (prior && (blocks.length >= max || dependent || abbrev)) blocks[blocks.length-1] += ' ' + sentence;
+      else blocks.push(sentence);
+    }
+    return blocks;
+  }
+  const renderedVideoRecaps = new WeakMap();
+  function renderVideoRecapBody(body,text,level) {
+    const previous = renderedVideoRecaps.get(body);
+    if (previous?.text === text && previous.level === level) return;
+    renderedVideoRecaps.set(body,{text,level});
+    body.replaceChildren(...videoRecapItems(text,level).map(item => node('li','yat-recap-item',item)));
+  }
   function renderVideoRecap(view,first,key) {
     const language = videoLanguage(), level = videoLevel(view.id), address = videoRecapStorageKey(view.id,language,level);
     const record = cachedVideoRecap(view.id,language,level);
@@ -986,11 +1015,11 @@
     view.videoDetail.hidden = !key && !displayed;
     view.videoButton.hidden = Boolean(record) || (view.short && !busy && !queued && !note && !displayed);
     view.videoButton.disabled = busy || queued;
-    view.videoButton.textContent = busy ? 'Recapping video…' : queued ? 'Video recap queued…' : key ? (view.short ? 'Retry video recap' : 'Recap video') : 'Set key to recap video';
+    view.videoButton.textContent = busy ? (videoProgress.get(address) || 'Recapping video…') : queued ? 'Waiting for a video recap slot…' : key ? (view.short ? 'Retry video recap' : 'Recap video') : 'Set key to recap video';
     view.videoLabel.textContent = 'Video recap' + (displayed ? ' · ' + LEVELS[record ? level : 'short'].label +
       ' · Written by ' + RECAP_WRITERS[displayed.provider] : '');
     view.videoLabel.hidden = false;
-    view.videoBody.textContent = displayed?.text || '';
+    renderVideoRecapBody(view.videoBody,displayed?.text || '',record ? level : 'short');
     view.videoBody.hidden = !displayed;
     view.videoNote.textContent = record || busy || queued ? '' : note;
     view.videoNote.hidden = !view.videoNote.textContent;
@@ -1039,7 +1068,7 @@
       retryAt:Date.now() + Math.max(61000,retryAfterDelay(headers))};
   }
   function askVideoGemini(key,uri,language,model,timeoutMs,level) {
-    const style = level === 'short' ? 'Give one compact paragraph with the key takeaway and one or two supported specifics.' :
+    const style = level === 'short' ? 'Give one or two concise takeaways, one per line. Include the key takeaway and one supported specific when useful.' :
       level === 'balanced' ? 'Give two or three concise takeaways, one per line, strongest first. Keep distinct useful specifics.' :
       'Give three to five concise takeaways, one per line. Include distinct examples, context and caveats when supported. Do not pad thin material.';
     const prompt = 'Recap only what is actually shown or said in the supplied video, not its title, thumbnail, description or comments. ' +
@@ -1097,9 +1126,9 @@
       } catch { fail('Couldn’t start the video recap.','video-unavailable'); }
     });
   }
-  async function askVideoWithFallback(key,uri,language,current,automatic,deadline,level) {
-    const models = forceFlashLite() ? [MODEL] : automatic ? [MODEL,HELIUM_MODEL,VIDEO_RESERVE_MODEL] :
-      [HELIUM_MODEL,MODEL,VIDEO_RESERVE_MODEL];
+  async function askVideoWithFallback(key,uri,language,current,automatic,deadline,level,progress=()=>{}) {
+    const models = forceFlashLite() ? [MODEL] : [MODEL,HELIUM_MODEL,VIDEO_RESERVE_MODEL];
+    let dispatched = false;
     let nextAt = Infinity;
     const failures = [];
     for (const model of models) {
@@ -1117,7 +1146,10 @@
       }
       starts.push(now);
       if (helium) heliumStarts.push(now);
-      const timeout = Math.min(budget,automatic ? 9000 : VIDEO_RECAP_MS);
+      const timeout = Math.min(budget,automatic ? 9000 : lite ? 18000 : helium ? 14000 : 10000);
+      const name = lite ? 'Flash-Lite' : helium ? 'Helium' : 'Flash 3.8';
+      progress(dispatched ? `Trying ${name}…` : `Recapping with ${name}…`);
+      dispatched = true;
       try { return await askVideoGemini(key,uri,language,model,timeout,level); }
       catch (err) {
         failures.push({kind:err?.kind,status:err?.status});
@@ -1197,7 +1229,7 @@
       }
       if (job.expires <= now) {
         videoQueue.delete(address);
-        setVideoNote(address,'No free video recap is available right now.'); status(job.view.id); continue;
+        setVideoNote(address,'Timed out waiting for a video recap slot. Tap to retry.'); status(job.view.id); continue;
       }
       wakeAt = Math.min(wakeAt,job.expires);
       if (job.readyAt > now) { wakeAt = Math.min(wakeAt,job.readyAt); continue; }
@@ -1224,7 +1256,7 @@
       key === getKey() && videoLanguage() === language && liveView(view);
     const canStartModel = () => current() && (!automatic || (!document.hidden && autoEnabled() && visibleShort(view)));
     if (!canStartModel()) return;
-    const job = queuedJob || {view,page,key,language,level,readyAt:Date.now(),expires:Date.now()+150000,attempt:0};
+    const job = queuedJob || {view,page,key,language,level,readyAt:Date.now(),expires:Date.now() + (automatic ? 28000 : VIDEO_DEADLINE_MS)};
     if (videoFlights.size >= MAX_VIDEO_RECAPS) {
       if (!automatic) {
         if (videoQueue.size < MAX_QUEUED_VIDEO_RECAPS) {
@@ -1232,25 +1264,26 @@
           setVideoNote(address,'');
         } else setVideoNote(address,'Video recap queue is full. Try again when a recap finishes.');
         status(id);
+        drainVideoQueue();
       }
       return;
     }
     videoFlights.add(address);
     const deadline = Math.min(job.expires,Date.now() + (automatic ? 28000 : VIDEO_DEADLINE_MS));
     setVideoNote(address,'');
-    status(id);
+    const progress = label => {
+      if (!current()) return;
+      videoProgress.set(address,label);
+      status(id);
+    };
+    progress('Checking video…');
     try {
-      const uri = job.uri || await verifiedPublicVideo(id,canStartModel,view.short);
+      const uri = await verifiedPublicVideo(id,canStartModel,view.short);
       if (!canStartModel()) return;
-      const recap = await askVideoWithFallback(key,uri,language,canStartModel,automatic,deadline,level);
+      const recap = await askVideoWithFallback(key,uri,language,canStartModel,automatic,deadline,level,progress);
       if (!recap?.text) {
         if (automatic) autoShortAttempts.delete(address);
-        else if (current()) {
-          const readyAt = Math.max(recap?.retryAt || 0,Date.now()+1200);
-          if (recap?.retryAt && job.attempt < 1 && readyAt+3000 < job.expires && videoQueue.size < MAX_QUEUED_VIDEO_RECAPS)
-            videoQueue.set(address,{...job,uri,readyAt,attempt:job.attempt+1});
-          else setVideoNote(address,explainVideoFailure(recap));
-        }
+        else if (current()) setVideoNote(address,explainVideoFailure(recap));
         return;
       }
       if (current()) saveVideoRecap(id,language,recap,level);
@@ -1263,6 +1296,7 @@
         if (showVideoFailure(automatic,err?.kind)) setVideoNote(address,err?.message || 'Couldn’t recap this video.');
       }
     } finally {
+      videoProgress.delete(address);
       videoFlights.delete(address);
       status(id);
       drainVideoQueue();
@@ -1978,7 +2012,7 @@
     deepButton.hidden = true;
     const chooseComment = level=>void chooseCommentLevel(view,level);
     const watchCommentDetail = watch ? makeDetailGroup('Comment recap detail',chooseComment) : null;
-    const modelButton = node('button','yat-button yat-model','Helium first');
+    const modelButton = node('button','yat-button yat-model','Helium for comments');
     modelButton.type = 'button';
     modelButton.addEventListener('click',event => {
       event.preventDefault();
@@ -1987,7 +2021,7 @@
     });
     const videoSection = node('div','yat-video-recap');
     const videoButton = node('button','yat-button','Recap video'), videoLabel = node('span','yat-label'),
-      videoBody = node('p','yat-video-paragraph'), videoNote = node('span','yat-note');
+      videoBody = node('ul','yat-video-list yat-recap-list'), videoNote = node('span','yat-note');
     videoSection.hidden = true;
     videoButton.type = 'button';
     videoNote.setAttribute('role','status');
@@ -2315,8 +2349,7 @@
     '.yat-detail-group .yat-button[aria-pressed="true"]{outline:1px solid currentColor;outline-offset:-2px}', 
     '.yat-next{margin-top:7px;padding-top:5px;border-top:1px solid #80868b66}',
     '.yat-video-recap{clear:both;margin-top:5px}',
-    '.yat-video-recap:has(.yat-video-paragraph:not([hidden])){border-block-start:1px solid #80868b55;padding-block-start:5px}',
-    '.yat-video-paragraph{margin:0;white-space:pre-line;overflow-wrap:anywhere;line-height:1.38}',
+    '.yat-video-recap:has(.yat-video-list:not([hidden])){border-block-start:1px solid #80868b55;padding-block-start:5px}',
     '.yat-note{display:block;margin-top:2px}',
     'html [data-yat-short-fit]:has(.yat-short:not([hidden])){height:auto!important;block-size:auto!important;max-height:none!important;max-block-size:none!important;min-block-size:min-content!important}',
     '.yat-short{font-size:12px;position:static}.yat-short .yat-paragraph{display:block}',
