@@ -6,9 +6,9 @@ const slice = (a,b) => src.slice(src.indexOf('  function '+a+'('),src.indexOf(' 
 const elem = () => ({hidden:false,disabled:false,textContent:'',setAttribute(){}, children:[]});
 const routes = ['https://m.youtube.com/results?search_query=Tipping+&sp=EgIIBA%253D%253D','https://m.youtube.com/results?search_query=Tipping','https://www.youtube.com/results?search_query=Tipping&sp=EgIIBA%3D%3D'];
 function harness(href, short) {
-  const id='Tipping0001', card={id,title:'Tipping',short,box:elem(),body:elem(),label:elem(),button:elem(),note:elem(),deepSection:elem(),deepLabel:elem(),deepBody:elem(),deepButton:elem(),modelButton:elem(),commentDetail:elem(),commentDetailStatus:elem()};
+  const id='Tipping0001', card={id,title:'Tipping',short,box:elem(),body:elem(),label:elem(),button:elem(),note:elem(),deepSection:elem(),deepLabel:elem(),deepBody:elem(),deepButton:elem(),deepDetail:elem(),modelButton:elem(),commentDetail:elem(),commentDetailStatus:elem()};
   const h={URL,Date,location:new URL(href),listeners:new Map([[id,{views:new Set([card])}]]),pending:new Map(),retryable:new Map(),errors:new Map(),inFlight:new Set(),deepWaiting:new Set(),waitingForBudget:false,navigating:false,pause:'',CACHE:'c',DEEP_CACHE:'d',THIN_COMMENTS:'thin',LEVELS:{short:{label:'Short'}},selected:null,recoveryCalls:0,
-    liveView:()=>true, firstUncachedView:()=>card, autoEnabled:()=>h.enabled, enabled:true, getKey:()=>h.key,key:'mock', cache:(_,ns)=>ns==='d'?null:h.selected, takeawayText:x=>x, thinRecapText:()=>false, renderRecapBody(e,t){e.textContent=t;}, recapLabel:p=>p,commentLevelFor:()=> 'short',updateDetailGroup(){},forceFlashLite:()=>false,canScanMore:()=>false,pendingKey:(id,d)=>d?id+'-deep':id,putPending(job){h.pending.set(job.id,job);},scheduleRecovery(){h.recoveryCalls++;}};
+    liveView:()=>true, firstUncachedView:()=>card, autoEnabled:()=>h.enabled, enabled:true, getKey:()=>h.key,key:'mock', cache:(_,ns)=>ns==='d'?null:h.selected, takeawayText:x=>x, thinRecapText:()=>false, renderRecapBody(e,t){e.textContent=t;}, recapLabel:p=>p,nextCommentLevel:()=> 'short',commentLevelFor:()=> 'short',updateDetailGroup(){},forceFlashLite:()=>false,canScanMore:()=>false,pendingKey:(id,d)=>d?id+'-deep':id,putPending(job){h.pending.set(job.id,job);},scheduleRecovery(){h.recoveryCalls++;}};
   vm.runInNewContext("function error(message,kind){return {message,kind};}"+slice('status','refresh')+slice('queueSearchRecap','askBackup')+slice('commentSourceFailure','__NO_SUCH_FUNCTION__').split('  async function fetchPublicComments(')[0]+'\nthis.ui={status,queueSearchRecap,commentSourceFailure}',h);
   return {id,card,h};
 }
@@ -47,4 +47,3 @@ for (const route of routes) for (const short of [false,true]) {
   assert.match(src,/!rows.size && !first.sawCommentText[\s\S]{0,250}commentSourceFailure\('comments','body'\)/);
 }
 console.log('PASS: filtered and unfiltered mobile, desktop search, Shorts and video states, one tap, retry, quota, disabled and consent safeguards.');
-
