@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.58
+// @version      0.3.59
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -141,7 +141,7 @@
   const dayFormat = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'});
   const CHAIN_CONSENT = PREFIX + 'openrouter-fallback-chain-v1';
   const HELIUM_RETRY = PREFIX + 'helium-retry-at-v1';
-  const COMMENT_RESERVES=['gemini-4-hydrogen',VIDEO_RESERVE_MODEL];
+  const COMMENT_RESERVES=['gemini-4-hydrogen',VIDEO_RESERVE_MODEL,'gemma-4-31b-it','gemma-4-26b-a4b-it'];
   const blockKey=model=>PREFIX+'comment-model-retry:'+model;
   const blockedUntil=model=>Number(GM_getValue(blockKey(model),0))||0;
   const nextReserve=()=>forceFlashLite()?Infinity:Math.min(...COMMENT_RESERVES.map(blockedUntil));
@@ -742,6 +742,7 @@
     return fallback;
   }
   const RECAP_WRITERS = Object.freeze({
+    'gemma-4-31b-it':'Gemma 4 31B (Google)', 'gemma-4-26b-a4b-it':'Gemma 4 26B (Google)',
     hydrogen:'Gemini 4 Hydrogen', helium:'Gemini Helium', 'flash-lite':'Gemini 3.5 Flash-Lite', 'flash-38':'Gemini 3.8 Flash',
     'qwen-local-summary':'Qwen 3.5 4B (on phone)', qwen:'Qwen 3.8 27B (backup)', gemma:'Gemma 4 31B (backup)'
   });
@@ -1000,7 +1001,12 @@
   }
   function askGemini(key, prompt, count, model = MODEL) {
     const timeoutMs = model === VIDEO_RESERVE_MODEL ? 45000 : REQUEST_MS;
-    const payload = {model,store:false,response_format:RESPONSE_FORMAT,input:[{type:'text',text:prompt}]};
+    const gemma = model.startsWith('gemma-4-');
+    const endpoint = gemma ? 'https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent' : API;
+    const payload = gemma ? {
+      contents:[{role:'user',parts:[{text:'Return only JSON with boolean grounded and string summary. If ungrounded use an empty summary. '+prompt}]}],
+      generationConfig:{temperature:0.2,maxOutputTokens:2048}
+    } : {model,store:false,response_format:RESPONSE_FORMAT,input:[{type:'text',text:prompt}]};
     return new Promise((resolve, reject) => {
       let timer, finished = false;
       function settle(fn, value) {
@@ -1011,11 +1017,11 @@
       }
       try {
         const req = GM_xmlhttpRequest({
-          method: 'POST', url: API, anonymous: true, redirect: 'error', timeout: timeoutMs,
+          method: 'POST', url: endpoint, anonymous: true, redirect: 'error', timeout: timeoutMs,
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
           data: JSON.stringify(payload),
           onload(res) {
-            if (res.finalUrl && res.finalUrl !== API) return settle(reject, error('Unexpected Gemini response.', 'pause'));
+            if (res.finalUrl && res.finalUrl !== endpoint) return settle(reject, error('Unexpected Gemini response.', 'pause'));
             const code = res.status, body = res.responseText || '';
             const fail = (message, kind, status = code) => settle(reject, {...error(message,kind),status});
             if (code === 401 || /API_KEY_INVALID|API key not valid/i.test(body)) return fail('Gemini rejected the key. Check it in the userscript menu.', 'pause',401);
@@ -1028,9 +1034,13 @@
             if (code === 0 || code >= 500) return fail('Gemini temporarily unavailable (' + code + ') for this video.', 'unavailable');
             if (code < 200 || code >= 300) return fail('Gemini could not summarize these comments (' + code + ').');
             try {
-              const summary = answer(JSON.parse(body));
+              const data=JSON.parse(body);
+              const candidate=gemma && data.candidates?.[0];
+              if(gemma && candidate?.finishReason!=='STOP')throw Error('Incomplete response');
+              const summary = answer(gemma ? {status:'completed',output_text:candidate.content.parts
+                .filter(p=>!p.thought).map(p=>p.text||'').join('').trim().replace(/^```(?:json)?\s*|\s*```$/gi,'')} : data);
               if (summary && !englishRecap(summary)) return fail('The model didn’t return an English comment recap.','wrong-language');
-              return summary ? settle(resolve, {text:summary, count, provider:model === HELIUM_MODEL ? 'helium' : model === VIDEO_RESERVE_MODEL ? 'flash-38' : model === MODEL ? 'flash-lite' : 'hydrogen'}) : fail(THIN_COMMENTS, 'ungrounded');
+              return summary ? settle(resolve, {text:summary, count, provider:gemma ? model : model === HELIUM_MODEL ? 'helium' : model === VIDEO_RESERVE_MODEL ? 'flash-38' : model === MODEL ? 'flash-lite' : 'hydrogen'}) : fail(THIN_COMMENTS, 'ungrounded');
             } catch { return fail('Gemini returned an unreadable response.', 'invalid'); }
           },
           onerror: () => settle(reject, error('Could not reach Gemini for this video.', 'unavailable')),
@@ -1722,6 +1732,36 @@
           }
         }
       }
+      let retryAt=Infinity;
+      if (backupKey && !backupStop && !forceFlashLite()) {
+        const k = backupKey;
+        const active = () => current() && k === getBackupKey();
+        if (!active()) throw error('Comment recap canceled for this page.','canceled');
+
+        let thin = 0;
+        const retryModels = [];
+        for (const model of models) {
+          if (!active()) throw error('Comment recap canceled for this page.','canceled');
+          if (forceFlashLite()) throw providerWait(comments,Infinity);
+          if (backupBlockedUntil > Date.now() || (modelBlockedUntil.get(model.id) || 0) > Date.now()) {
+            retryModels.push(model);
+            continue;
+          }
+          try {
+            const value = await askBackup(k,prompt,comments.length,model);
+            if (!active()) throw error('Comment recap canceled for this page.','canceled');
+            return value;
+          } catch (err) {
+            if (err?.kind==='canceled') throw err;
+            if (err?.kind==='backup-stop') break;
+            if (['ungrounded','wrong-language'].includes(err?.kind)) thin++;
+            else retryModels.push(model);
+          }
+        }
+        if (!active()) throw error('Comment recap canceled for this page.','canceled');
+        if (thin && !retryModels.length) throw error(THIN_COMMENTS,'ungrounded');
+        retryAt=backupAvailableAt(retryModels);
+      }
       const englishComments = phoneReady ? comments.filter(c=>typeof c==='string' && /[a-z]{3}/i.test(c)) : [];
       if (allowLocal && englishComments.length && !forceFlashLite() && phoneKey === phoneRecapKey() && current()) {
         const title=view.title || (view.watch?view.card?.querySelector?.('h1')?.textContent:'') || '';
@@ -1731,33 +1771,8 @@
           return {text,count:selectPhoneCandidates(englishComments).length,provider:'qwen-local-summary',topicChecked:2};
         if(text===null && !backupKey)throw error(THIN_COMMENTS,'ungrounded');
       }
-      if (!backupKey || forceFlashLite()) throw providerWait(comments,Infinity);
-      const k = backupKey;
-      const active = () => current() && k === getBackupKey();
-      if (!active()) throw error('Comment recap canceled for this page.','canceled');
-      if (backupStop) throw backupStop;
-      let thin = 0;
-      const retryModels = [];
-      for (const model of models) {
-        if (!active()) throw error('Comment recap canceled for this page.','canceled');
-        if (forceFlashLite()) throw providerWait(comments,Infinity);
-        if (backupBlockedUntil > Date.now() || (modelBlockedUntil.get(model.id) || 0) > Date.now()) {
-          retryModels.push(model);
-          continue;
-        }
-        try {
-          const value = await askBackup(k,prompt,comments.length,model);
-          if (!active()) throw error('Comment recap canceled for this page.','canceled');
-          return value;
-        } catch (err) {
-          if (['canceled','backup-stop'].includes(err?.kind)) throw err;
-          if (['ungrounded','wrong-language'].includes(err?.kind)) thin++;
-          else retryModels.push(model);
-        }
-      }
-      if (!active()) throw error('Comment recap canceled for this page.','canceled');
-      if (thin && !retryModels.length) throw error(THIN_COMMENTS,'ungrounded');
-      throw providerWait(comments,backupAvailableAt(retryModels));
+      if (backupKey && backupStop) throw backupStop;
+      throw providerWait(comments,retryAt);
     };
     // Only Helium-first mode attempts Helium. Its failures do not cool
     // down Flash-Lite or fetch another comment batch.
