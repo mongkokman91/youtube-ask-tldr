@@ -6,6 +6,8 @@ Version 0.3 replaces video previews with a short **Comment recap** under support
 
 Your existing Gemini key stays saved. Choose **Enable comment recaps** once because the inputs changed. After enabling, the script sends sampled public comment text, without author metadata, to your existing Gemini project. Nothing enables billing. Use a Free tier key to avoid charges. The script limits itself to three concurrent jobs and eight ordinary starts per 61 seconds per tab. Recaps are cached for up to a day; old video previews are never reused. Hadzy is not needed.
 
+**Search results (v0.3.55):** On supported video and Shorts cards, filtered and unfiltered results keep their selected filters. While an automatic recap is waiting, use **Recap comments** to request that result. If YouTube returns an unreadable comment batch, **Retry recap** is available without refreshing; explicitly disabled comments are not retried. Search recap controls do not load more videos.
+
 **Mobile feed:** On supported regular Home and Subscriptions mobile video cards, the recap renders below the whole native metadata block at the card’s full width. Recap points render as separate list items. A long one-line saved recap may be split at safe sentence boundaries without shortening its text or requesting it again. A thin batch does not show a warning; **Scan more comments** appears only if the first batch supplied a verified next batch. It never pages automatically.
 
 **Load more videos (mobile):** On mobile YouTube Home, Subscriptions, and channel video feeds, when the supported native video continuation is present, scroll to **Load more videos** and click to open one batch of video cards. Previously loaded cards and comment recaps are unaffected. Watch pages, search, Shorts, and unsupported layouts keep YouTube’s normal behavior.
@@ -30,5 +32,6 @@ Test the comment parser and request behavior without API credentials:
 
 ```sh
 node --check youtube-ask-tldr.user.js
+node tests/test_search_recap.cjs
 node test-comments.cjs
 ```

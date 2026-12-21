@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.54
+// @version      0.3.55
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.54';
+  const SCRIPT_VERSION = '0.3.55';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 60000, VIDEO_EXTENDED_MS = 90000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), videoProgress = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -512,7 +512,11 @@
       }
     };
     sample(first.rows, COMMENT_SAMPLE, COMMENT_BYTES);
-    if (!rows.size && !first.sawCommentText) throw error('No public comments could be loaded.');
+    if (!rows.size && !first.sawCommentText) {
+      // Ambiguous empty data is not proof that comments are disabled. Offer
+      // a user-initiated retry without silently issuing another request.
+      throw {...commentSourceFailure('comments','body'), message:'YouTube returned no readable comments.'};
+    }
     // Remember only an explicit version from a verified public-video response.
     if (explicitVersion) {
       const record = {version:clientVersion,at:Date.now()};
@@ -860,16 +864,20 @@
       const firstRetry = !summary && enabled && key && retryable.has(id);
       const manualFirstQueued = !summary && enabled && key && firstJob?.manual;
       const deepQueued = deepWaiting.has(id) || pending.has(next), deepRetry = retryable.has(next);
-      view.button.hidden = !setup && !firstRetry && !manualFirstQueued;
-      view.button.disabled = Boolean(manualFirstQueued || (firstRetry && (pause || inFlight.has(id))));
-      view.button.textContent = manualFirstQueued ? 'Queued' : firstRetry ? 'Retry recap' :
-        key ? 'Enable comment recaps' : 'Set key for comment recaps';
       const error = enabled && key && !summary ? errors.get(id) || (oldThin ? THIN_COMMENTS : '') : '';
+      const searchRequest = location.pathname === '/results' && !summary && !error && enabled && key &&
+        !firstJob && !firstRetry && !inFlight.has(id);
+      view.button.hidden = !setup && !firstRetry && !manualFirstQueued && !searchRequest;
+      view.button.disabled = Boolean(manualFirstQueued || ((firstRetry || searchRequest) && (pause || inFlight.has(id))));
+      view.button.textContent = manualFirstQueued ? 'Queued' : firstRetry ? 'Retry recap' :
+        searchRequest ? 'Recap comments' : key ? 'Enable comment recaps' : 'Set key for comment recaps';
       const thin = error === THIN_COMMENTS;
       const scanMore = thin && !view.watch && !view.scanExhausted && canScanMore(id);
       const showPause = enabled && key && pause && (view === first || firstRetry || manualFirstQueued || deepQueued || deepRetry);
-      view.note.textContent = showPause || (summary || firstJob ? '' :
-        inFlight.has(id) && !view.deepBusy ? 'Reading top comments…' : thin && !view.watch ? '' : error || '');
+      view.note.textContent = showPause || (summary ? '' :
+        firstJob ? (location.pathname === '/results' && !manualFirstQueued ? 'Waiting to retry comments.' : '') :
+        inFlight.has(id) && !view.deepBusy ? 'Reading top comments…' : thin && !view.watch ? '' : error ||
+        (searchRequest && waitingForBudget ? 'Automatic recaps are waiting for the request limit.' : ''));
       if (view.deepButton) {
         view.deepButton.hidden = (!summary && !extraText && !(view.watch && thin) && !scanMore &&
           !deepQueued && !deepRetry && !view.deepBusy) || !enabled || !key;
@@ -1463,6 +1471,15 @@
       else errors.delete(view.id);
     }
     putPending({...job,manual:true,attempt:0,readyAt:Math.max(now,job.retryAt||0),expires:now + 26*3600000});
+    status(view.id);
+    scheduleRecovery();
+    return true;
+  }
+  function queueSearchRecap(view) {
+    if (location.pathname !== '/results' || navigating || pause || !autoEnabled() || !getKey() || !liveView(view) ||
+        inFlight.has(view.id) || pending.has(view.id) || cache(view.id) || errors.has(view.id)) return false;
+    const now = Date.now();
+    putPending({id:view.id,page:location.href,title:view.title,manual:true,readyAt:now,expires:now+5*60000});
     status(view.id);
     scheduleRecovery();
     return true;
@@ -2110,7 +2127,9 @@
     button.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
-      if (event.isTrusted && !retryRecap(view)) enableWithConsent();
+      if (!event.isTrusted || retryRecap(view)) return;
+      if (autoEnabled() && getKey()) queueSearchRecap(view);
+      else enableWithConsent();
     });
     const deepButton = node('button','yat-button yat-deeper','Recap more comments');
     const deepSection = node('div','yat-next');
