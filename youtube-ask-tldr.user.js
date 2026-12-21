@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.52
+// @version      0.3.53
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.52';
+  const SCRIPT_VERSION = '0.3.53';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 60000, VIDEO_EXTENDED_MS = 90000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), videoProgress = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -1892,16 +1892,36 @@
     scheduleAuto();
   }
 
-  function fitMobileShort(card, parent) {
-    // Mark just the sizing ancestors on the mobile shelf path, not the reel
-    // links, thumbnails, or whole feed. Rules activate only with a visible box.
+  const mobileShortRows = new WeakMap();
+  function mobileShortAnchor(card) {
+    if (location.hostname !== 'm.youtube.com' || /^\/shorts(?:\/|$)/.test(location.pathname)) return null;
+    // The native shelf owns thumbnail, caption, and title clipping. Never
+    // insert recap content into that shelf or change its sizing.
     const shelf = card.closest(SHORT_SHELF);
     const rail = card.closest('ytm-rich-section-renderer');
-    const edge = rail || shelf?.closest('ytm-rich-item-renderer,ytd-rich-item-renderer') || shelf || card;
-    for (let el = parent; el && el !== document.body; el = el.parentElement) {
-      el.setAttribute('data-yat-short-fit', '');
-      if (el === edge) break;
+    const edge = rail || shelf?.closest('ytm-rich-item-renderer') || shelf ||
+      card.closest('ytm-rich-item-renderer,ytm-item-section-renderer') || card;
+    // Don't inject into an interactive or horizontally clipped container.
+    if (!edge.parentElement || edge.parentElement.closest('a[href],button,[role="button"]')) return null;
+    return edge;
+  }
+  function mobileShortRow(anchor) {
+    let row = mobileShortRows.get(anchor);
+    if (!row || row.previousElementSibling !== anchor) {
+      if (!row) {
+        row = node('div','yat-short-row');
+        row.setAttribute('aria-label','Shorts recaps');
+        mobileShortRows.set(anchor,row);
+      }
+      anchor.after(row);
     }
+    return row;
+  }
+  function ownsRecap(card, view) {
+    if (!view.shortRow) return card.contains(view.box);
+    const edge = mobileShortAnchor(card);
+    return edge && edge === view.shortAnchor && view.shortRow.isConnected &&
+      view.shortRow.previousElementSibling === edge && view.shortRow.contains(view.box);
   }
 
   function refreshDetail() {
@@ -2036,6 +2056,9 @@
   }
   function mount(card, id, parent, short, title, watch = false) {
     const mobileRow = !watch && !short ? mobileFeedRecapRow(card,parent) : null;
+    const shortAnchor = !watch && short ? mobileShortAnchor(card) : null;
+    if (!watch && short && location.hostname === 'm.youtube.com' && !shortAnchor) return false;
+    const shortRow = shortAnchor ? mobileShortRow(shortAnchor) : null;
     const box = node('section', watch ? 'yat-box yat-watch' : short ? 'yat-box yat-short' :
       mobileRow ? 'yat-box yat-mobile-feed' : 'yat-box');
     box.setAttribute('aria-label', 'YouTube comment recap');
@@ -2084,7 +2107,7 @@
     commentDetailStatus.setAttribute('role','status');
     commentDetailStatus.hidden = true;
     videoSection.append(videoLabel,videoDetail,videoBody,videoButton,videoNote);
-    const view = { id, card, box, label, body, button, deepButton, deepSection, deepLabel, deepBody, note, short, title, watch, mobileFeed:Boolean(mobileRow), watchCommentDetail, modelButton, videoSection, videoButton, videoLabel, videoBody, videoNote, videoDetail, commentDetail, commentDetailStatus, expanded:openExtra.has(id) };
+    const view = { id, card, box, shortAnchor, shortRow, label, body, button, deepButton, deepSection, deepLabel, deepBody, note, short, title, watch, mobileFeed:Boolean(mobileRow), watchCommentDetail, modelButton, videoSection, videoButton, videoLabel, videoBody, videoNote, videoDetail, commentDetail, commentDetailStatus, expanded:openExtra.has(id) };
     videoButton.addEventListener('click',event => {
       event.preventDefault();
       event.stopPropagation();
@@ -2095,6 +2118,7 @@
       event.stopPropagation();
       if (event.isTrusted && ((view.expanded && cache(view.id,DEEP_CACHE,commentLevelFor(view))) || !retryRecap(view,true))) void runDeeper(view);
     });
+    if (shortRow && title) box.append(node('div','yat-short-title',title));
     box.append(modelButton,label);
     if (watchCommentDetail || commentDetail) box.append(watchCommentDetail || commentDetail,commentDetailStatus);
     box.append(body,deepSection,button,deepButton,note,videoSection);
@@ -2108,13 +2132,18 @@
     record.views.add(view);
     seen.set(card, view);
     if (watch) parent.prepend(box);
+    else if (shortRow) shortRow.append(box);
     else if (mobileRow) mobileRow.after(box);
     else parent.append(box);
-    if (short && location.hostname === 'm.youtube.com') fitMobileShort(card, parent);
     status(id);
+    return true;
   }
   function dispose(card, view) {
     view.box.remove();
+    if (view.shortRow && !view.shortRow.childElementCount) {
+      view.shortRow.remove();
+      if (mobileShortRows.get(view.shortAnchor) === view.shortRow) mobileShortRows.delete(view.shortAnchor);
+    }
     const record = listeners.get(view.id);
     record?.views.delete(view);
     if (record && !record.views.size) {
@@ -2277,7 +2306,7 @@
     syncVideoFeedGate();
     if (navigating) return;
     let changed = false;
-    for (const [card, view] of seen) if (!card.isConnected || !card.contains(view.box) || (view.watch && !liveView(view))) { dispose(card, view); changed = true; }
+    for (const [card, view] of seen) if (!card.isConnected || !ownsRecap(card,view) || (view.watch && !liveView(view))) { dispose(card, view); changed = true; }
     const onWatch = location.pathname === '/watch';
     if (onWatch) {
       const watch = watchTarget();
@@ -2303,8 +2332,7 @@
       let parent = title.closest(META) || title.closest('h3,h4')?.parentElement ||
         card.querySelector(META) || card;
       if (!card.contains(parent) || parent.closest('a[href],button,[role="button"]')) parent = card;
-      mount(card,id,parent,media.short,media.title);
-      changed = true;
+      if (mount(card,id,parent,media.short,media.title)) changed = true;
     }
     if (changed) refresh();
     scheduleAuto();
@@ -2398,7 +2426,10 @@
     '.yat-video-recap{clear:both;margin-top:5px}',
     '.yat-video-recap:has(.yat-video-list:not([hidden])){border-block-start:1px solid #80868b55;padding-block-start:5px}',
     '.yat-note{display:block;margin-top:2px}',
-    'html [data-yat-short-fit]:has(.yat-short:not([hidden])){height:auto!important;block-size:auto!important;max-height:none!important;max-block-size:none!important;min-block-size:min-content!important}',
+    '.yat-short-row{display:flow-root;clear:both;position:relative;grid-column:1/-1;flex:0 0 100%;min-width:0;max-width:100%;padding:0 12px;box-sizing:border-box}',
+    '.yat-short-row:not(:has(>.yat-short:not([hidden]))){display:none!important}',
+    '.yat-short-row>.yat-short{display:flow-root;min-width:0;margin:8px 0;padding:8px 10px}',
+    '.yat-short-title{font-weight:700;margin-block-end:4px;overflow-wrap:anywhere}',
     '.yat-short{font-size:12px;position:static}.yat-short .yat-paragraph{display:block}',
     'html[dark] .yat-box,html[dark-theme] .yat-box{color:#f1f3f4}',
     'html[dark] .yat-box:has(.yat-paragraph:not([hidden])),html[dark-theme] .yat-box:has(.yat-paragraph:not([hidden])){background:#262930}',
