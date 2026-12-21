@@ -79,5 +79,17 @@ function make(plan){
  assert.equal(local.provider,'qwen-local-summary');
  assert.equal(local.text,result);
  assert.match(phone.calls.at(-1).url,/^http:\/\/127\.0\.0\.1:/);
+ const topical=(summary,rows,title)=>api.validatePhoneSummary(JSON.stringify({summary,ids:[1]}),rows,title);
+ assert.equal(topical('The viewer expresses skepticism about trusting AI and its bubbles.', ['I have skepticism about trusting AI and those bubbles.'],'How to repair a flat bicycle tire'),'');
+ assert.equal(topical('The video demonstrates using ham for a tire change as a humorous tool.', ['Are you using ham for the tire change?'],'How to fix a flat bike tyre'),'');
+ assert.equal(topical(result,comments,'Replacing the rubber gasket'),result);
+ assert.equal(validate(result,[1,1]),'');
+ const offline=make([...models.map(()=>daily),...Array(2).fill([200,{choices:[{finish_reason:'stop',message:{content:JSON.stringify({summary:result,ids:[1]})}}]}])]);
+ await assert.rejects(offline.request(),e=>e.kind==='provider-wait');
+ offline.g.set('dot-local-comment-model-key-v1','c'.repeat(48));
+ const pair=await Promise.all([offline.request(),offline.request(true)]);
+ assert.ok(pair.every(r=>r.provider==='qwen-local-summary' && r.topicChecked));
+ assert.equal(offline.calls.length,6);
+ console.log('PASS: queued phone summaries, irrelevant reactions and source IDs');
  console.log('PASS: daily limits, reserve order, batch reuse, Lite-only, key rejection, paired local synthesis and stale quotes');
 })().catch(e=>{console.error(e);process.exitCode=1});
