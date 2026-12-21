@@ -20,7 +20,9 @@ Your existing Gemini key stays saved. Choose **Enable comment recaps** once beca
 
 **Recap more comments (v0.3.12):** Keeps the first recap visible and adds a separate **Next comments** overview directly below it. Only the next unseen top-level comments (up to 20) go into the second recap; it never replaces the first with a combined 40-comment summary. It reads at most one extra batch, only on click. The button can hide or reopen the cached next recap without another request. Empty or unreadable batches leave the first recap alone.
 
-**Model choice:** Tap **Helium first** on a recap to switch future requests to **Flash-Lite only**, or tap again to switch back. Flash-Lite only does not use Helium or OpenRouter. The recap shows who wrote it when the model is known. Saved recaps are not re-generated. In Helium first mode, new feed, watch-page and **Recap more comments** requests try Gemini Helium first with your existing Gemini key. When Helium is rate-limited, out of daily quota, or unavailable, the same sample goes straight to Gemini 3.5 Flash-Lite. The script remembers Helium’s retry window across tabs; the per-tab pacing limit is five starts per 61 seconds. Use a Google Free Tier key to avoid charges. No changes to billing or key storage are required.
+**Comment models** — With **Helium for comments**, the script tries Helium, 3.5 Flash-Lite, Hydrogen and 3.8 Flash in that order when a model runs out of quota or becomes unavailable. They share the existing Google project and reuse the same cleaned comments for that video. **Flash-Lite only** excludes all other models. The script skips models on cooldown and queues eligible retries while the page stays open. The displayed time is the earliest retry, subject to request limits. Free tiers have limits. Use a free-tier project to avoid charges.
+
+**Local fallback** — If a compatible local service is already paired, it can return a summary with supporting comment IDs before the optional OpenRouter models. The script rejects unsupported IDs and copied comments and ignores older quote-only phone recaps. It installs no model. Video settings and provider permissions are unchanged.
 
 **Optional automatic backups:** Select **Enable free model backups / set OpenRouter key** once in the userscript menu. In Helium first mode, if the Gemini routes are unavailable, the script can try Qwen, then Gemma if Qwen fails. All attempts reuse the same cleaned sample; model failover never loads more YouTube comments. Both backups are pinned to free variants with zero cost limits. Shared OpenRouter key, billing, or quota errors stop the chain; missing comments never start it. If you previously enabled Qwen, select the menu once to allow Gemma too; your saved key is reused.
 
@@ -28,10 +30,10 @@ If YouTube omits the comment client version, the script can reuse a recent versi
 
 Transcript copy, video-link copy, and the desktop progress-bar feature are unchanged.
 
-Test the comment parser and request behavior without API credentials:
+Run the search and comment fallback checks without API credentials.
 
 ```sh
 node --check youtube-ask-tldr.user.js
 node tests/test_search_recap.cjs
-node test-comments.cjs
+node tests/test_comment_backups.cjs
 ```
