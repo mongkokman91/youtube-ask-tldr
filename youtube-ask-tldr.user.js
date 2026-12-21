@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.53
+// @version      0.3.54
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.53';
+  const SCRIPT_VERSION = '0.3.54';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 60000, VIDEO_EXTENDED_MS = 90000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), videoProgress = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -391,17 +391,45 @@
     }
     return '';
   }
+  function commentSourceFailure(stage,outcome,wait=0) {
+    const subject = stage === 'comments' ? 'the comment list' : 'the video page';
+    if (outcome === 429) return error('YouTube limited requests for '+subject+'. Try again later.','yt-source-limited');
+    if ([401,403,451].includes(outcome)) return error('YouTube denied access to '+subject+'.','yt-source-denied');
+    const transient = ['TimeoutError','AbortError',408,500,502,503,504].includes(outcome);
+    if (transient || outcome === 'network' || outcome === 'body') {
+      return {...error('Could not load '+subject+' from YouTube.','yt-source-retry'),
+        transient,retryAt:Date.now()+Math.max(2000,wait)};
+    }
+    return error('YouTube did not return '+subject+'.');
+  }
   async function fetchPublicComments(id, deeper = false, current = () => true, remember = false) {
     if (!/^[\w-]{11}$/.test(id)) throw error('Invalid video link.');
     const watch = new URL('/watch', location.origin);
     watch.searchParams.set('v', id);
     const common = {credentials:'omit', redirect:'error', referrerPolicy:'no-referrer'};
     async function get(url, init, asJSON) {
+      const stage = asJSON ? 'comments' : 'page';
+      const check = () => { if (!current()) throw error('Comment recap canceled for this page.','canceled'); };
+      check();
       let resp;
       try { resp = await fetch(url, {...common, ...init, signal: AbortSignal.timeout(COMMENT_TIMEOUT)}); }
-      catch { throw error('YouTube comment request failed. Retry on reload.', 'video'); }
-      if (!resp.ok) throw error('YouTube comments are temporarily unavailable.', 'video');
-      return asJSON ? resp.json() : resp.text();
+      catch (err) {
+        check();
+        throw commentSourceFailure(stage,['TimeoutError','AbortError'].includes(err?.name) ? err.name : 'network');
+      }
+      check();
+      if (!resp.ok) {
+        const header = resp.headers?.get('Retry-After');
+        throw commentSourceFailure(stage,resp.status,header ? retryAfterDelay('Retry-After: '+header) : 0);
+      }
+      let body;
+      try { body = await (asJSON ? resp.json() : resp.text()); }
+      catch (err) {
+        check();
+        throw commentSourceFailure(stage,['TimeoutError','AbortError'].includes(err?.name) ? err.name : 'body');
+      }
+      check();
+      return body;
     }
     const html = await get(watch, deeper ? {cache:'no-cache'} : {}, false);
     const data = initialObject(html, 'ytInitialData');
@@ -1430,7 +1458,11 @@
     if (deeper ? cache(view.id,DEEP_CACHE,commentLevelFor(view)) : cache(view.id)) return false;
     retryable.delete(key);
     const now = Date.now();
-    putPending({...job,manual:true,attempt:0,readyAt:now,expires:now + 26*3600000});
+    if (job.sourceRetry) {
+      if (deeper) view.deepNote = '';
+      else errors.delete(view.id);
+    }
+    putPending({...job,manual:true,attempt:0,readyAt:Math.max(now,job.retryAt||0),expires:now + 26*3600000});
     status(view.id);
     scheduleRecovery();
     return true;
@@ -1699,7 +1731,12 @@
           clearCooldown();
         } else {
           errors.set(id, message);
-          if (!retry && !fallback && ['unavailable','timeout'].includes(err?.kind)) {
+          if (err?.kind === 'yt-source-retry') {
+            const expires = Date.now() + 5*60000;
+            const job = {id,page,title,sourceRetry:true,retryAt:err.retryAt,providerWait:true,readyAt:err.retryAt,expires};
+            if (err.transient && !retry && !fallback && job.readyAt < expires) putPending(job);
+            else offerRetry(job);
+          } else if (!retry && !fallback && ['unavailable','timeout'].includes(err?.kind)) {
             const now = Date.now();
             putPending({id,page,title,comments:err.comments,readyAt:now + 8000,expires:now + 5*60000});
           }
@@ -1770,6 +1807,9 @@
         if (['no-more','duplicates'].includes(err?.kind)) view.scanExhausted = true;
         view.deepNote = err?.kind === 'ungrounded' ? 'No concrete takeaways in the next comments.' :
           err?.message || 'Could not load a deeper recap.';
+        if (err?.kind === 'yt-source-retry') {
+          offerRetry({id,page,title:view.title,deeper:true,sourceRetry:true,retryAt:err.retryAt,providerWait:true});
+        }
         if (err?.kind === 'rate' && !pause) cooldown(err.delay,page);
       }
     } finally {
