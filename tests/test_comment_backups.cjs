@@ -10,7 +10,7 @@ const comments=['I solved the noise by changing the rubber gasket, not by tighte
 const result='Two viewers said the replacement gasket stopped the noise without tightening the screws.';
 const good=[200,{status:'completed',output_text:JSON.stringify({grounded:true,summary:result})}];
 const daily=[429,{error:{message:'Requests per day exhausted'}}];
-const models=['gemini-helium','gemini-3.5-flash-lite','gemini-4-hydrogen','gemini-3.8-flash'];
+const models=['gemini-helium','gemini-3.5-flash-lite','gemini-4-hydrogen','gemini-3.8-flash','gemma-4-31b-it','gemma-4-26b-a4b-it'];
 function make(plan){
  const g=new Map([[prefix+'gemini-key','test'],[prefix+'auto-comments-v1',true]]);
  const calls=[];
@@ -51,10 +51,22 @@ function make(plan){
    assert.ok(f.calls.every(c=>c.url==='https://generativelanguage.googleapis.com/v1beta/interactions' &&
      c.payload.input[0].text===f.calls[0].payload.input[0].text && c.payload.store===false));
  }
+ for(const index of [4,5]){
+   const f=make([...Array(index).fill(daily),[200,{candidates:[{finishReason:'STOP',content:{parts:[{thought:true,text:'ignore'},{text:good[1].output_text}]}}]}]]);
+   f.g.set('dot-local-comment-model-key-v1','a'.repeat(48));
+   assert.equal((await f.request()).provider,models[index]);
+   assert.equal(f.calls.at(-1).url,'https://generativelanguage.googleapis.com/v1beta/models/'+models[index]+':generateContent');
+   assert.ok(f.calls.at(-1).payload.contents[0].parts[0].text.includes(comments[0]));
+ }
+ const remote=make([...models.map(()=>daily),[200,{choices:[{finish_reason:'stop',message:{content:good[1].output_text}}]}]]);
+ remote.g.set(prefix+'qwen-free-key-v1','sk-or-'+'a'.repeat(48));
+ remote.g.set('dot-local-comment-model-key-v1','a'.repeat(48));
+ assert.equal((await remote.request()).provider,'qwen');
+ assert.equal(remote.calls.length,7);
  const limited=make(models.map(()=>daily));
  await assert.rejects(limited.request(),e=>e.kind==='provider-wait'&&e.comments===comments);
  await assert.rejects(limited.request(),e=>e.kind==='provider-wait');
- assert.equal(limited.calls.length,4);
+ assert.equal(limited.calls.length,6);
  const restricted=make([daily,good]);
  restricted.g.set(prefix+'recap-model-mode-v1','lite');
  await assert.rejects(restricted.request(),e=>e.kind==='provider-wait');
@@ -89,7 +101,7 @@ function make(plan){
  offline.g.set('dot-local-comment-model-key-v1','c'.repeat(48));
  const pair=await Promise.all([offline.request(),offline.request(true)]);
  assert.ok(pair.every(r=>r.provider==='qwen-local-summary' && r.topicChecked));
- assert.equal(offline.calls.length,6);
+ assert.equal(offline.calls.length,8);
  console.log('PASS: queued phone summaries, irrelevant reactions and source IDs');
  console.log('PASS: daily limits, reserve order, batch reuse, Lite-only, key rejection, paired local synthesis and stale quotes');
 })().catch(e=>{console.error(e);process.exitCode=1});
