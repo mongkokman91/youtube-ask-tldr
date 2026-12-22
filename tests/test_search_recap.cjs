@@ -47,3 +47,96 @@ for (const route of routes) for (const short of [false,true]) {
   assert.match(src,/!rows.size && !first.sawCommentText[\s\S]{0,250}commentSourceFailure\('comments','body'\)/);
 }
 console.log('PASS: filtered and unfiltered mobile, desktop search, Shorts and video states, one tap, retry, quota, disabled and consent safeguards.');
+
+// Exercise the actual scheduler with a virtual clock and identical 1s jobs.
+// No YouTube or model requests are issued.
+function mobileQueue(script=src) {
+  let now=100000, serial=0;
+  const timers=new Map(), dispatch=[], saved=new Set();
+  const ctx={window:{innerWidth:390,innerHeight:800},document:{hidden:false},location:new URL('https://m.youtube.com/'),
+    Date:{now:()=>now},setTimeout(fn,ms){timers.set(++serial,{fn,at:now+ms});return serial;},clearTimeout:id=>timers.delete(id),
+    autoEnabled:()=>true,getKey:()=>'mock',videoManualWaiting:()=>false,foregroundDetailReady:()=>false,
+    pause:'',navigating:false,cooldownUntil:0,batchPage:'',resumeWave:false,firstWave:true,scrollPermit:0,
+    gestureAt:0,autoTimer:undefined,scanTimer:undefined,MAX_VIDEOS:3,recovery:false,starts:[],seen:new Map(),
+    inFlight:new Set(),pending:new Map(),errors:new Map(),retryable:new Map(),deepWaiting:new Set(),rateLimited:new Set(),
+    liveView:v=>!v.stale,cache:id=>saved.has(id),refresh(){},scan:()=>ctx.api.scheduleAuto(),
+    run(v){
+      assert(!ctx.inFlight.has(v.id)&&!saved.has(v.id));
+      ctx.inFlight.add(v.id);
+      ctx.starts.push(now);
+      dispatch.push({id:v.id,ms:now-100000});
+      assert(ctx.inFlight.size<=3 && ctx.starts.length<=8);
+      ctx.setTimeout(()=>{ctx.inFlight.delete(v.id);saved.add(v.id);ctx.api.scheduleAuto();},1000);
+    }};
+  vm.runInNewContext(script.slice(script.indexOf('  const WINDOW_MS'),script.indexOf('  const KEY ='))+
+    script.slice(script.indexOf('  function canAuto('),script.indexOf('  function noteGesture('))+
+    script.slice(script.indexOf('  function scheduleScan('),script.indexOf('  for (const [level,preset] of Object.entries(LEVELS)) GM_registerMenuCommand'))+
+    '\nthis.api={scheduleScan,scheduleAuto,load:()=>{if(typeof noteHomeBatch==="function")noteHomeBatch()}};',ctx);
+  const advance=ms=>{
+    const end=now+ms;
+    for(let n=0;n<2000;n++){
+      const next=[...timers.entries()].sort((a,b)=>a[1].at-b[1].at)[0];
+      if(!next || next[1].at>end){now=end;return;}
+      timers.delete(next[0]);now=next[1].at;next[1].fn();
+    }
+    throw Error('Timer spin');
+  };
+  function add(id,top,props={}){
+    const card={isConnected:true,closest:()=>null,getClientRects:()=>[{}],
+      getBoundingClientRect:()=>({top,bottom:top+355,left:0,right:390})};
+    ctx.seen.set(card,{card,id,...props});
+    return card;
+  }
+  return {ctx,dispatch,advance,add,saved,...ctx.api};
+}
+function appendedFeed(script=src){
+  const q=mobileQueue(script);
+  for(let i=0;i<16;i++)q.add('old'+i,i*400);
+  q.scheduleScan();q.advance(5000);
+  for(const {card} of q.ctx.seen.values())card.getBoundingClientRect=()=>({top:-950,bottom:-595,left:0,right:390});
+  q.load();
+  q.add('new0',10);
+  q.add('new1',830);
+  q.add('new0',470);
+  q.add('stale',180,{stale:true});
+  q.add('removed',80).isConnected=false;
+  q.add('waiting',60);q.ctx.pending.set('waiting',{});
+  q.add('saved',55);q.saved.add('saved');
+  q.scheduleScan();q.advance(190000);
+  return q.dispatch;
+}
+{
+  const jobs=appendedFeed();
+  assert.deepEqual(jobs.slice(6,8).map(x=>x.id),['new0','new1']);
+  assert(jobs[6].ms-5000<=150,'new cards stalled behind old cards');
+  assert.equal(jobs.length,18);
+  assert.equal(new Set(jobs.map(x=>x.id)).size,jobs.length);
+  assert(jobs[8].ms>=jobs[0].ms+61000,'budget bypassed');
+  const idle=mobileQueue();
+  for(let i=0;i<10;i++)idle.add('item'+i,i*400);
+  idle.scheduleScan();idle.advance(5000);assert.equal(idle.dispatch.length,6);
+  idle.advance(27000);assert.equal(idle.dispatch.length,8);
+  idle.advance(33000);assert.equal(idle.dispatch.length,10);
+  const capped=mobileQueue();
+  for(let i=0;i<16;i++)capped.add('queued'+i,i*400);
+  capped.scheduleScan();capped.advance(35000);
+  capped.load();capped.add('next',5);capped.scheduleScan();
+  capped.advance(25000);assert.equal(capped.dispatch.length,8);
+  capped.advance(2000);assert.equal(capped.dispatch[8].id,'next');
+  const other=mobileQueue();
+  other.ctx.location=new URL('https://m.youtube.com/results?search_query=repair');
+  other.add('earlier',1100);other.add('visible',0);
+  other.scheduleScan();other.advance(500);
+  assert.equal(other.dispatch[0].id,'earlier');
+  const paused=mobileQueue();
+  paused.add('one',10);paused.scheduleScan();paused.ctx.document.hidden=true;
+  paused.advance(1000);assert.equal(paused.dispatch.length,0);
+  paused.ctx.document.hidden=false;paused.ctx.autoEnabled=()=>false;paused.scheduleAuto();
+  paused.advance(1000);assert.equal(paused.dispatch.length,0);
+  const busy=mobileQueue();
+  for(let i=0;i<12;i++)busy.add('old'+i,i*400);
+  busy.scheduleAuto();busy.advance(300);
+  busy.add('during',10);busy.scheduleScan();busy.advance(1000);
+  assert.equal(busy.dispatch[3].id,'during');
+  console.log('PASS: mobile Home second batch, visible priority with busy slots, duplicate/stale cards, idle fill, request and consent limits');
+}
