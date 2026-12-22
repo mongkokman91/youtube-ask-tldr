@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.59
+// @version      0.3.60
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -141,7 +141,8 @@
   const dayFormat = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'});
   const CHAIN_CONSENT = PREFIX + 'openrouter-fallback-chain-v1';
   const HELIUM_RETRY = PREFIX + 'helium-retry-at-v1';
-  const COMMENT_RESERVES=['gemini-4-hydrogen',VIDEO_RESERVE_MODEL,'gemma-4-31b-it','gemma-4-26b-a4b-it'];
+  const LITE_BACKUP='gemini-3.1-flash-lite';
+  const COMMENT_RESERVES=['gemini-4-hydrogen',VIDEO_RESERVE_MODEL,LITE_BACKUP,'gemma-4-31b-it','gemma-4-26b-a4b-it'];
   const blockKey=model=>PREFIX+'comment-model-retry:'+model;
   const blockedUntil=model=>Number(GM_getValue(blockKey(model),0))||0;
   const nextReserve=()=>forceFlashLite()?Infinity:Math.min(...COMMENT_RESERVES.map(blockedUntil));
@@ -742,7 +743,7 @@
     return fallback;
   }
   const RECAP_WRITERS = Object.freeze({
-    'gemma-4-31b-it':'Gemma 4 31B (Google)', 'gemma-4-26b-a4b-it':'Gemma 4 26B (Google)',
+    'gemini-3.1-flash-lite':'Gemini 3.1 Flash-Lite', 'gemma-4-31b-it':'Gemma 4 31B (Google)', 'gemma-4-26b-a4b-it':'Gemma 4 26B (Google)',
     hydrogen:'Gemini 4 Hydrogen', helium:'Gemini Helium', 'flash-lite':'Gemini 3.5 Flash-Lite', 'flash-38':'Gemini 3.8 Flash',
     'qwen-local-summary':'Qwen 3.5 4B (on phone)', qwen:'Qwen 3.8 27B (backup)', gemma:'Gemma 4 31B (backup)'
   });
@@ -1000,12 +1001,12 @@
 
   }
   function askGemini(key, prompt, count, model = MODEL) {
-    const timeoutMs = model === VIDEO_RESERVE_MODEL ? 45000 : REQUEST_MS;
-    const gemma = model.startsWith('gemma-4-');
-    const endpoint = gemma ? 'https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent' : API;
-    const payload = gemma ? {
-      contents:[{role:'user',parts:[{text:'Return only JSON with boolean grounded and string summary. If ungrounded use an empty summary. '+prompt}]}],
-      generationConfig:{temperature:0.2,maxOutputTokens:2048}
+    const direct = model.startsWith('gemma-4-') || model===LITE_BACKUP;
+    const timeoutMs = model === VIDEO_RESERVE_MODEL ? 45000 : direct ? 30000 : REQUEST_MS;
+    const endpoint = direct ? 'https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent' : API;
+    const payload = direct ? {
+      contents:[{role:'user',parts:[{text:'Return only JSON with boolean grounded and string summary. If ungrounded use an empty summary. Report each result as one person’s experience. Preserve the difference between inability and refusal. Do not infer safety, intent or compatibility from anecdotes. Never turn a single report into a rule. Keep amounts and conditions tied to the person who reported them. '+prompt}]}],
+      generationConfig:{temperature:0.2,maxOutputTokens:2048,thinkingConfig:{thinkingLevel:'minimal'}}
     } : {model,store:false,response_format:RESPONSE_FORMAT,input:[{type:'text',text:prompt}]};
     return new Promise((resolve, reject) => {
       let timer, finished = false;
@@ -1035,12 +1036,12 @@
             if (code < 200 || code >= 300) return fail('Gemini could not summarize these comments (' + code + ').');
             try {
               const data=JSON.parse(body);
-              const candidate=gemma && data.candidates?.[0];
-              if(gemma && candidate?.finishReason!=='STOP')throw Error('Incomplete response');
-              const summary = answer(gemma ? {status:'completed',output_text:candidate.content.parts
+              const candidate=direct && data.candidates?.[0];
+              if(direct && candidate?.finishReason!=='STOP')throw Error('Incomplete response');
+              const summary = answer(direct ? {status:'completed',output_text:candidate.content.parts
                 .filter(p=>!p.thought).map(p=>p.text||'').join('').trim().replace(/^```(?:json)?\s*|\s*```$/gi,'')} : data);
               if (summary && !englishRecap(summary)) return fail('The model didn’t return an English comment recap.','wrong-language');
-              return summary ? settle(resolve, {text:summary, count, provider:gemma ? model : model === HELIUM_MODEL ? 'helium' : model === VIDEO_RESERVE_MODEL ? 'flash-38' : model === MODEL ? 'flash-lite' : 'hydrogen'}) : fail(THIN_COMMENTS, 'ungrounded');
+              return summary ? settle(resolve, {text:summary, count, provider:direct ? model : model === HELIUM_MODEL ? 'helium' : model === VIDEO_RESERVE_MODEL ? 'flash-38' : model === MODEL ? 'flash-lite' : 'hydrogen'}) : fail(THIN_COMMENTS, 'ungrounded');
             } catch { return fail('Gemini returned an unreadable response.', 'invalid'); }
           },
           onerror: () => settle(reject, error('Could not reach Gemini for this video.', 'unavailable')),
