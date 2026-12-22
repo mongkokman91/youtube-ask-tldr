@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Ask TL;DR
 // @namespace    local.youtube-ask-tldr
-// @version      0.3.60
+// @version      0.3.61
 // @homepageURL  https://github.com/mongkokman91/youtube-ask-tldr
 // @updateURL    https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
 // @downloadURL  https://raw.githubusercontent.com/mongkokman91/youtube-ask-tldr/main/youtube-ask-tldr.user.js
@@ -49,7 +49,7 @@
     {id:'google/gemma-4-31b-it:free',label:'Gemma',cache:'gemma'}
   ];
   const PREFIX = 'youtube-ask-tldr:', CACHE = PREFIX + 'comments-v5:', DEEP_CACHE = PREFIX + 'comments-next-v2:';
-  const SCRIPT_VERSION = '0.3.57';
+  const SCRIPT_VERSION = '0.3.61';
   const VIDEO_RECAP_CACHE = PREFIX + 'video-capsule-v1:', VIDEO_DEADLINE_MS = 60000, VIDEO_EXTENDED_MS = 90000, VIDEO_PREFLIGHT_MS = 6500;
   const VIDEO_RECAP_TTL = 24*3600000;
   const videoNotes = new Map(), videoProgress = new Map(), autoShortAttempts = new Set(), videoRouteBackoff = new Map();
@@ -945,7 +945,9 @@
           'Comment recap queued · retry after '+new Date(firstJob.readyAt).toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'})) :
         firstJob ? (location.pathname === '/results' && !manualFirstQueued ? 'Waiting to retry comments.' : '') :
         inFlight.has(id) && !view.deepBusy ? 'Reading top comments…' : thin && !view.watch ? '' : error ||
-        (searchRequest && waitingForBudget ? 'Automatic recaps are waiting for the request limit.' : ''));
+        (searchRequest && waitingForBudget ? 'Automatic recaps are waiting for the request limit.' :
+          waitingForBudget && enabled && key && location.hostname === 'm.youtube.com' && location.pathname === '/' ?
+            'Recap queued · waiting for the request limit' : ''));
       if (view.deepButton) {
         view.deepButton.hidden = (!summary && !extraText && !(view.watch && thin) && !scanMore &&
           !deepQueued && !deepRetry && !view.deepBusy) || !enabled || !key;
@@ -2033,6 +2035,43 @@
     const {top, bottom} = view.card.getBoundingClientRect();
     return bottom > 0 && top < window.innerHeight * 1.5;
   }
+  const mobileHome = () => location.hostname === 'm.youtube.com' && location.pathname === '/';
+  const HOME_HOLD_MS = 30000, HOME_RESERVED = 2;
+  let homeIdleTimer, homeBatch;
+  function noteHomeBatch() {
+    if (mobileHome()) homeBatch = {page:location.href, until:Date.now()+15000, previous:new WeakSet(seen.keys())};
+  }
+  function clearHomeQueue() {
+    clearTimeout(homeIdleTimer);
+    homeIdleTimer = homeBatch = undefined;
+  }
+  // Select by geometry before doing expensive media and cache lookups. A
+  // recycled card is still checked against its live video ID before dispatch.
+  function homeCandidates() {
+    if (homeBatch && (homeBatch.page !== location.href || homeBatch.until <= Date.now())) homeBatch = undefined;
+    const height = window.innerHeight, ranked = [];
+    for (const view of seen.values()) {
+      if (!view.card.isConnected || inFlight.has(view.id) || pending.has(view.id) ||
+          errors.has(view.id) || retryable.has(view.id)) continue;
+      const {top,bottom,left,right} = view.card.getBoundingClientRect();
+      if (bottom <= top) continue;
+      const across = right > 0 && left < window.innerWidth;
+      const visible = across && bottom > 0 && top < height && withinShortShelf(view);
+      const added = across && homeBatch && !homeBatch.previous.has(view.card) && top >= height && top < 2*height;
+      const rank = visible ? 0 : added ? 1 : !across ? 4 : top >= height ? 2 : 3;
+      ranked.push({view,rank,distance:bottom <= 0 ? -bottom : Math.max(0,top)});
+    }
+    ranked.sort((a,b)=>a.rank-b.rank || a.distance-b.distance);
+    return ranked;
+  }
+  function wakeHomeBacklog(at) {
+    if (homeIdleTimer) return;
+    const page = location.href;
+    homeIdleTimer = setTimeout(() => {
+      homeIdleTimer = undefined;
+      if (location.href === page && mobileHome()) scheduleAuto();
+    },Math.max(1,at-Date.now()));
+  }
   function scheduleAuto() {
     if (autoTimer || deepWaiting.size || videoManualWaiting() || foregroundDetailReady() || !canAuto()) return;
     const page = location.href;
@@ -2048,16 +2087,28 @@
       const entireList = isRecapList(), initial = firstWave && !recovering;
       if (!entireList && !initial && !resumeWave && !recovering && Date.now() > scrollPermit) return;
       if (inFlight.size >= MAX_VIDEOS) return;
-      const slots = Math.min(normalSlots(), MAX_VIDEOS - inFlight.size, recovering ? 3 : MAX_VIDEOS);
+      const available = normalSlots(), home = mobileHome();
+      const slots = Math.min(available, MAX_VIDEOS - inFlight.size, recovering ? 3 : MAX_VIDEOS);
+      const releaseAt = starts[0] + HOME_HOLD_MS;
       const key = getKey(), ids = new Map();
       let hasLoaded = false;
-      for (const view of seen.values()) {
+      if (home && !slots && waitingForBudget) return;
+      for (const entry of home ? homeCandidates() : seen.values()) {
+        const view = home ? entry.view : entry;
+        if (recovering && !rateLimited.has(view.id)) continue;
         if (!isLoaded(view) || !liveView(view)) continue;
         hasLoaded = true;
-        if (recovering && !rateLimited.has(view.id)) continue;
         if ((!entireList && (!withinShortShelf(view) || !nearViewport(view))) ||
             inFlight.has(view.id) || pending.has(view.id) || cache(view.id) || errors.has(view.id) || retryable.has(view.id)) continue;
-        if (!ids.has(view.id)) ids.set(view.id, view);
+        if (ids.has(view.id)) continue;
+        // Keep the last two normal starts for newly visible videos during
+        // the opening burst. Idle pages still finish the full list.
+        if (home && slots && !recovering && entry.rank > 1 &&
+            available - ids.size <= HOME_RESERVED && Date.now() < releaseAt) {
+          wakeHomeBacklog(releaseAt);
+          break;
+        }
+        ids.set(view.id, view);
         if (ids.size > slots) break;
       }
       if (!slots && ids.size) { waitForBudget(page); return; }
@@ -2072,7 +2123,7 @@
         for (const media of [...ids.values()].slice(0, slots)) void run(media,key,recovering);
         if (resumeWave) scheduleAuto();
       }
-    }, 250);
+    }, mobileHome() ? 55 : 250);
   }
   function noteGesture(event) {
     if (event.isTrusted) gestureAt = Date.now();
@@ -2099,6 +2150,8 @@
     if (!recentGesture) return;
     scheduleShortVideoRecap();
     scheduleRecovery();
+    // Coalesce continuous scrolling instead of postponing every dispatch.
+    if (mobileHome()) { scheduleAuto(); return; }
     if (!down && !sideways) return;
     scrollPermit = Date.now() + 7000;
     if (inFlight.size >= MAX_VIDEOS) resumeWave = true;
@@ -2490,6 +2543,7 @@
         gate.page !== location.href || findVideoFeedContinuation()?.sentinel !== gate.sentinel) return;
     event.preventDefault();
     event.stopPropagation();
+    noteHomeBatch();
     gate.baseline = new Set(feedVideoCards(gate.grid,gate.history,gate.related));
     gate.released = true;
     gate.button.textContent = 'Loading videos…';
@@ -2572,7 +2626,7 @@
   }
   function scheduleScan() {
     if (scanTimer) return;
-    scanTimer = setTimeout(() => { scanTimer = undefined; scan(); }, 160);
+    scanTimer = setTimeout(() => { scanTimer = undefined; scan(); }, mobileHome() ? 70 : 160);
   }
   for (const [level,preset] of Object.entries(LEVELS)) GM_registerMenuCommand('Recap detail: ' + preset.label, () => setDetail(level));
   GM_addValueChangeListener(MODEL_MODE,(_name,_old,_new,remote) => { if (remote) refresh(); });
@@ -2698,6 +2752,7 @@
   }).observe(document.body, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href','hidden','aria-hidden','data-style','content','title','aria-label','content-type','video-id']});
   document.addEventListener('yt-navigate-start', () => {
     navigating = true;
+    clearHomeQueue();
     videoQueue.clear();
     videoChoices.clear();
     detailPage = '';
