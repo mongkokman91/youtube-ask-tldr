@@ -1,0 +1,67 @@
+name: Recap regression checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recap-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node:
+    name: Node regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Check userscript syntax and run current mocked regression tests
+        run: |
+          node --check youtube-ask-tldr.user.js
+          node --check youtube-ask-tldr.meta.js
+          node --test tests/test_comment_backups.cjs tests/test_feed_gate.cjs tests/test_helium.cjs tests/test_search_recap.cjs
+      - name: Run legacy comment and recovery harnesses (advisory)
+        id: legacy
+        # These predate the recap renderer API changes; keep their failures visible.
+        continue-on-error: true
+        run: node --test test-comments.cjs tests/test_recovery.cjs
+      - name: Flag failing legacy harnesses in the run summary
+        if: steps.legacy.outcome == 'failure'
+        run: |
+          echo "::warning::Legacy comment/recovery harnesses failed. These suites are advisory until their removed renderer hooks are replaced."
+          echo '⚠️ The legacy comment or recovery harness failed. See the advisory step logs.' >> "$GITHUB_STEP_SUMMARY"
+
+  mobile:
+    name: Mocked mobile Chromium (advisory until baseline is verified)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install pinned Playwright and Chromium
+        run: |
+          python -m pip install --no-deps playwright==1.62.0 pyee==13.0.1 greenlet==3.5.5 typing-extensions==4.16.0
+          python -m playwright install --with-deps chromium
+      - name: Run the mocked mobile browser suite
+        id: mobile-fixture
+        continue-on-error: true
+        run: python tests/test_mobile.py
+      - name: Flag failed browser assertions in the run summary
+        if: steps.mobile-fixture.outcome == 'failure'
+        run: |
+          echo "::warning::The advisory mobile Chromium fixture failed. See the browser step logs."
+          echo '⚠️ The mocked mobile browser fixture failed. See the advisory step logs.' >> "$GITHUB_STEP_SUMMARY"

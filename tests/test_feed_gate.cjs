@@ -3,10 +3,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '..', 'youtube-ask-tldr.user.js'), 'utf8');
-const box = vm.createContext({ URL, document: {}, setTimeout, clearTimeout });
-const start = source.indexOf('  // Gate only the native continuation');
+const box = vm.createContext({ URL, document: {querySelector: () => null}, setTimeout, clearTimeout });
+const start = source.indexOf('  const MOBILE_VIDEO_CONTINUATION =');
 assert.ok(start >= 0);
-vm.runInContext("let navigating = false; function node(tag, cls, text){const x=document.createElement(tag,cls);x.textContent=text;return x;}\n" +
+vm.runInContext("let navigating = false; function noteHomeBatch(){} function node(tag, cls, text){const x=document.createElement(tag,cls);x.textContent=text;return x;}\n" +
   source.slice(start, source.indexOf('  function scan()', start)) + "\nglobalThis.testAPI={syncVideoFeedGate};", box);
 const f = box.testAPI;
   function el(tag,cls=''){
@@ -141,5 +141,5 @@ const f = box.testAPI;
   assert.equal(newCard.parentElement,grid);
   box.location=new URL('https://m.youtube.com/feed/subscriptions');
   box.document.createElement=el;
-  assert.match(source,/ytm-continuation-item-renderer\[data-yat-video-held\]\{display:none!important\}/);
+  assert.match(source,/ytm-continuation-item-renderer\[data-yat-video-held\],ytd-continuation-item-renderer\[data-yat-video-held\]\{display:none!important\}/);
   console.log('PASS: native Home/Subscriptions/channel feed is gated one batch per click, without touching loaded cards or other paths.');
