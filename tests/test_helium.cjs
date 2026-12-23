@@ -28,8 +28,8 @@ function fixture(plan = [], liteOnly = false) {
   let f=fixture();
   let req=(x,aut=false)=>x.api.askVideoWithFallback('fake',sample,'en',()=>true,aut,Date.now()+15000,'short');
   const result=await req(f);
-  assert.equal(result.provider,'helium');
-  assert.equal(f.seen[0].model,'gemini-helium');
+  assert.equal(result.provider,'flash-lite');
+  assert.equal(f.seen[0].model,'gemini-3.5-flash-lite');
   assert.equal(f.seen[0].store,false);
   assert.equal(f.seen[0].input[1].uri,sample);
   assert.equal(f.seen[0].response_format.mime_type,'application/json');
@@ -39,9 +39,11 @@ function fixture(plan = [], liteOnly = false) {
   f=fixture(); await req(f,true);
   assert.deepEqual(f.seen.map(x=>x.model),['gemini-3.5-flash-lite']);
   f=fixture([503]); await req(f);
-  assert.deepEqual(f.seen.map(x=>x.model),['gemini-helium','gemini-3.5-flash-lite']);
+  assert.deepEqual(f.seen.map(x=>x.model),['gemini-3.5-flash-lite','gemini-helium']);
   f=fixture([503]); await req(f,true);
   assert.deepEqual(f.seen.map(x=>x.model),['gemini-3.5-flash-lite','gemini-helium']);
+  f=fixture([503,503]); await req(f);
+  assert.deepEqual(f.seen.map(x=>x.model),['gemini-3.5-flash-lite','gemini-helium','gemini-3.8-flash']);
   f=fixture([],true); await req(f);
   assert.deepEqual(f.seen.map(x=>x.model),['gemini-3.5-flash-lite']);
   const k=f.api.videoRecapStorageKey('ucMzapyA6VQ','en','short');
